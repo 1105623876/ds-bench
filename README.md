@@ -4,7 +4,7 @@
 
 Run one task across several model/config variants in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and compare the trajectories side by side.
 
-The plugin registers one tool, `bench_run`. Each trial is a fresh one-shot `spawn` subagent that sees **only** the task text — no parent history — so the arms are comparable.
+The plugin registers two tools: `bench_run` to measure, `bench_history` to compare against past runs. Each trial is a fresh one-shot `spawn` subagent that sees **only** the task text — no parent history — so the arms are comparable.
 
 ## Why
 
@@ -88,6 +88,36 @@ There is no UI: `bench_run` is a model-facing tool, so you invoke it by asking t
 - **`tool ms`** — wall time inside tools, outside the model entirely.
 
 A measured `0` renders as `—`: no real trial costs zero tokens or waits zero milliseconds, so a literal zero means "not measured", never "instant".
+
+The report then attributes each slower arm's extra time against the fastest one, because "2.6× the first-token latency and a third less throughput" does not say which half to act on:
+
+```
+**Where the extra time went**
+
+- **mimo** spent 11427ms more than `flash`: 48% waiting (+5432ms), 52% generating (+5995ms)
+```
+
+Roughly half of that gap may disappear on another gateway or at another hour, and the rest never will. The two components do not sum to the raw `llm ms` delta — framing and per-step overhead live outside both — so the split is a share of what was actually attributed.
+
+### History
+
+Every confirmed run is recorded through the storage seam (`$DSH_HOME/storages/bench_runs.json` under the json backend), and `bench_history` reads it back:
+
+```jsonc
+{ "limit": 10, "task": "package.json" }   // both optional
+```
+
+It lists past runs newest-first and, for any task run more than once, reports how each arm drifted:
+
+```
+**Drift since the previous run of the same task**
+
+- `mimo` on "find the bigger package.json" — ttft -58%, tok/s = (08-16 23:40 → 08-17 09:15)
+```
+
+That line is the whole reason the ledger exists. First-token latency is the most time-variable number in the report, and one measurement cannot separate a slow endpoint from a busy minute — two can. Throughput holding while latency moves is provider load; both moving together is a route or model change.
+
+A dry run records nothing. Without the storage seam the run still completes and says it was not recorded.
 
 ### When the task itself is the problem
 

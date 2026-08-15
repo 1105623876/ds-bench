@@ -4,7 +4,7 @@
 
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 里把同一个任务跑在多个模型/配置变体上，并排对比它们的轨迹。
 
-插件只注册一个工具 `bench_run`。每次试验都是一个全新的一次性 `spawn` 子 agent，它**只**看得到任务文本、看不到父会话历史——这是各个 arm 可比的前提。
+插件注册两个工具：`bench_run` 负责测量，`bench_history` 负责和历史运行对比。每次试验都是一个全新的一次性 `spawn` 子 agent，它**只**看得到任务文本、看不到父会话历史——这是各个 arm 可比的前提。
 
 ## 为什么做这个
 
@@ -88,6 +88,36 @@ Ran 9/9 trials.
 - **`tool ms`** —— 花在工具内部的墙钟时间，完全在模型之外。
 
 测量值为 0 时渲染成 `—`：真实试验不可能花 0 token、不可能等 0 毫秒出首 token，所以字面的 0 只意味着"没测到"，绝不是"瞬间完成"。
+
+报告接着会把每个较慢 arm 相对最快 arm 多花的时间做归因，因为"首 token 慢 2.6 倍、吞吐低三分之一"这句话并不告诉你该动哪一半：
+
+```
+**Where the extra time went**
+
+- **mimo** spent 11427ms more than `flash`: 48% waiting (+5432ms), 52% generating (+5995ms)
+```
+
+这个差距里大约一半可能换个网关、换个时段就没了，另一半则永远不会。两个分量之和不等于 `llm ms` 的原始差值——框架开销和每步的其他成本不在这两者之内——所以百分比是"已归因部分"的占比。
+
+### 历史台账
+
+每一次确认执行的运行都会通过 storage seam 记录下来（json backend 下的 `$DSH_HOME/storages/bench_runs.json`），`bench_history` 负责读回：
+
+```jsonc
+{ "limit": 10, "task": "package.json" }   // 两个参数都可选
+```
+
+它按时间倒序列出历史运行，并对跑过不止一次的任务报告每个 arm 的漂移：
+
+```
+**Drift since the previous run of the same task**
+
+- `mimo` on "find the bigger package.json" — ttft -58%, tok/s = (08-16 23:40 → 08-17 09:15)
+```
+
+**这一行就是台账存在的全部理由。** 首 token 延迟是报告里时间敏感性最强的数字，单次测量分不清"端点本来就慢"和"那一分钟正好挤"——两次就能分清。吞吐稳住而延迟变动，是 provider 负载；两者一起动，是路由或模型换了。
+
+dry run 不写台账。storage seam 缺失时运行照常完成，并明确告知没有被记录。
 
 ### 当问题出在任务本身
 

@@ -67,6 +67,11 @@ const DEFAULT_DENY_TOOLS = ['ask_user_question']
 /** Output bytes handed to the check command; enough to grep, small enough for an env var. */
 const CHECK_OUTPUT_LIMIT = 8192
 
+/** Ledger identity in the storage seam; lands as `$DSH_HOME/storages/<unit>.json` under the json backend. */
+const LEDGER_BACKEND = 'json'
+const LEDGER_UNIT = 'bench_runs'
+const LEDGER_TABLE = 'runs'
+
 /** Median of a numeric sample; 0 for an empty one. Even-length takes the lower middle. */
 function median(values) {
   if (values.length === 0) return 0
@@ -113,6 +118,105 @@ function formatOutcomes(rows) {
   return [...bad.entries()].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k}×${n}`).join(', ')
 }
 
+/**
+ * `08-16 23:40` in LOCAL time. Provider load tracks local business hours, so a
+ * reader comparing an evening run with a morning one needs their own clock,
+ * not UTC.
+ */
+function localStamp(at) {
+  const d = new Date(at ?? 0)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/** First words of a task, so the history table stays readable. */
+function shorten(task) {
+  const text = String(task ?? '').replace(/\s+/g, ' ').trim()
+  return text.length <= 32 ? text : `${text.slice(0, 31)}…`
+}
+
+/** `+12%` / `-8%` / `=` — signed relative change, or `—` when the baseline was not measured. */
+function delta(now, before) {
+  if (!(before > 0) || !(now > 0)) return '—'
+  const pct = Math.round(((now - before) / before) * 100)
+  if (pct === 0) return '='
+  return pct > 0 ? `+${pct}%` : `${pct}%`
+}
+
+/**
+ * Compare each task's newest run against the previous one, per arm.
+ *
+ * This is the whole point of keeping a ledger: first-token latency is the most
+ * time-variable number in the report, and one measurement cannot tell a slow
+ * endpoint from a busy minute. Two runs can.
+ *
+ * @param runs - ledger records, newest first.
+ * @returns one line per arm that appears in two runs of the same task.
+ */
+function driftLines(runs) {
+  const byTask = new Map()
+  for (const run of runs) {
+    const key = String(run.task ?? '')
+    if (!byTask.has(key)) byTask.set(key, [])
+    byTask.get(key).push(run)
+  }
+
+  const lines = []
+  for (const [task, group] of byTask) {
+    if (group.length < 2) continue
+    const [newest, previous] = group
+    for (const v of newest.variants ?? []) {
+      const before = (previous.variants ?? []).find((p) => p.label === v.label)
+      if (before === undefined) continue
+      const ttft = delta(v.medTtftMs, before.medTtftMs)
+      const throughput = delta(v.medTokPerSec, before.medTokPerSec)
+      if (ttft === '—' && throughput === '—') continue
+      lines.push(
+        `\`${v.label}\` on ${JSON.stringify(shorten(task))} — ttft ${ttft}, tok/s ${throughput} `
+        + `(${localStamp(previous.at)} → ${localStamp(newest.at)})`,
+      )
+    }
+  }
+  return lines
+}
+
+/**
+ * Split each slower arm's extra model time against the fastest arm into
+ * waiting and generating.
+ *
+ * "2.6x the first-token latency and a third less throughput" does not say
+ * which one to act on; "half the gap is queueing" does — that half may vanish
+ * on another gateway or at another hour, and the rest never will.
+ *
+ * The two components rarely sum to the raw `llmMs` delta (framing and
+ * per-step overhead live outside both), so the split is reported as a share of
+ * what was actually attributed rather than of the whole gap.
+ *
+ * @param variants - measured arms, in report order.
+ * @returns one human-readable line per slower arm; empty when nothing is attributable.
+ */
+function attributeSlowness(variants) {
+  const usable = variants.filter((v) => v.runs > 0 && v.medLlmMs > 0 && (v.medTtftTotalMs > 0 || v.medDecodeMs > 0))
+  if (usable.length < 2) return []
+  const fastest = usable.reduce((best, v) => (v.medLlmMs < best.medLlmMs ? v : best))
+
+  const lines = []
+  for (const v of usable) {
+    if (v === fastest) continue
+    const extraWait = v.medTtftTotalMs - fastest.medTtftTotalMs
+    const extraGen = v.medDecodeMs - fastest.medDecodeMs
+    const attributed = extraWait + extraGen
+    if (attributed <= 0) continue
+    const waitPct = Math.round((extraWait / attributed) * 100)
+    lines.push(
+      `**${v.label}** spent ${v.medLlmMs - fastest.medLlmMs}ms more than \`${fastest.label}\`: `
+      + `${Math.max(waitPct, 0)}% waiting (+${Math.round(extraWait)}ms), `
+      + `${Math.max(100 - waitPct, 0)}% generating (+${Math.round(extraGen)}ms)`,
+    )
+  }
+  return lines
+}
+
 export function apply(ctx, config) {
   const providerName = typeof config?.providerName === 'string' ? config.providerName : DEFAULT_PROVIDER
   const maxTrials = Number.isSafeInteger(config?.maxTrials) && config.maxTrials > 0 ? config.maxTrials : DEFAULT_MAX_TRIALS
@@ -142,6 +246,61 @@ export function apply(ctx, config) {
     subprocessCtx = injected
     injected.on('dispose', () => { if (subprocessCtx === injected) subprocessCtx = undefined })
   })
+
+  // The results ledger. A benchmark whose numbers live only in chat scrollback
+  // cannot answer its own most useful question — "is this better than last
+  // week?" — and cannot support the one experiment that separates a busy hour
+  // from a slow model: the same matrix, run twice, hours apart.
+  let storageCtx
+  let unitPromise
+  ctx.inject(['storage'], (injected) => {
+    storageCtx = injected
+    unitPromise = undefined
+    injected.on('dispose', async () => {
+      const opening = unitPromise
+      storageCtx = undefined
+      unitPromise = undefined
+      // Reopening a unit that is still open rejects, so HMR must release it.
+      if (opening !== undefined) {
+        try { await (await opening).close() } catch { /* teardown is best effort */ }
+      }
+    })
+  })
+
+  /**
+   * Last timestamp handed to the ledger. History is ordered by `at`, and two
+   * runs landing in the same millisecond would tie — leaving the order to the
+   * record map's insertion order, which reads the drift backwards. Clamping
+   * keeps `at` strictly increasing within this process; across processes the
+   * real clock gap dominates.
+   */
+  let lastRecordedAt = 0
+  const nextRecordAt = () => {
+    lastRecordedAt = Math.max(Date.now(), lastRecordedAt + 1)
+    return lastRecordedAt
+  }
+
+  /** Open the ledger unit once and reuse it; `undefined` when storage is not composed. */
+  const openLedger = async (notes) => {
+    if (storageCtx === undefined) {
+      notes?.add('storage seam not composed: this run was not recorded in the ledger')
+      return undefined
+    }
+    if (unitPromise === undefined) {
+      unitPromise = (async () => {
+        const backend = storageCtx.storage.backend.get(LEDGER_BACKEND)
+        if (backend?.kv === undefined) throw new Error(`storage backend ${JSON.stringify(LEDGER_BACKEND)} serves no key-value facet`)
+        return backend.kv.open({ name: LEDGER_UNIT, version: 1, tables: [LEDGER_TABLE], hasGlobal: false })
+      })()
+    }
+    try {
+      return await unitPromise
+    } catch (error) {
+      unitPromise = undefined
+      notes?.add(`ledger unavailable: ${String(error?.message ?? error)}`)
+      return undefined
+    }
+  }
 
   /**
    * Build the per-trial tool restriction.
@@ -187,6 +346,8 @@ export function apply(ctx, config) {
       tokens: 0,
       llmMs: 0,
       ttftMs: 0,
+      ttftTotalMs: 0,
+      decodeMs: 0,
       tokPerSec: 0,
       toolMs: 0,
       toolMix: new Map(),
@@ -224,6 +385,10 @@ export function apply(ctx, config) {
           // becomes a diagnosis instead of an observation.
           if (stats.ttftSteps > 0) row.ttftMs = stats.ttftMs / stats.ttftSteps
           if (stats.decodeMs > 0) row.tokPerSec = (stats.decodeTokens / stats.decodeMs) * 1000
+          // Totals (not per-step) are what the attribution split needs: how
+          // many of an arm's extra milliseconds went to waiting vs generating.
+          row.ttftTotalMs = stats.ttftMs
+          row.decodeMs = stats.decodeMs
         }
       } catch (error) {
         notes.add(`sessionStats unavailable: ${String(error?.message ?? error)}`)
@@ -406,6 +571,16 @@ export function apply(ctx, config) {
     }
     lines.push('')
     lines.push('_`llm ms` splits into `ttft ms` (waiting on the provider) and `tok/s` (generation throughput): at comparable token volume, a gap in the first is queueing, a gap in the second is the model. `tool ms` is wall time spent inside tools, outside the model entirely._')
+
+    const attribution = attributeSlowness(value.variants)
+    if (attribution.length > 0) {
+      lines.push('')
+      lines.push('**Where the extra time went**')
+      lines.push('')
+      for (const line of attribution) lines.push(`- ${line}`)
+      lines.push('')
+      lines.push('_Waiting is provider-side and may differ by hour or gateway; generating is the model and will not. Re-run at another time to tell a durable gap from a busy one._')
+    }
     if (value.notes.length > 0) {
       lines.push('')
       for (const note of value.notes) lines.push(`- ⚠ ${note}`)
@@ -495,7 +670,7 @@ export function apply(ctx, config) {
               required: [
                 'label', 'provider', 'model', 'runs', 'completed', 'checked', 'passed',
                 'outcomes', 'medSteps', 'medToolCalls', 'medTokens', 'medLlmMs',
-                'medTtftMs', 'medTokPerSec', 'medToolMs', 'topTools',
+                'medTtftMs', 'medTokPerSec', 'medToolMs', 'medTtftTotalMs', 'medDecodeMs', 'topTools',
               ],
               properties: {
                 label: { type: 'string' },
@@ -513,6 +688,8 @@ export function apply(ctx, config) {
                 medTtftMs: { type: 'integer' },
                 medTokPerSec: { type: 'integer' },
                 medToolMs: { type: 'integer' },
+                medTtftTotalMs: { type: 'integer' },
+                medDecodeMs: { type: 'integer' },
                 topTools: { type: 'string' },
               },
             },
@@ -569,6 +746,8 @@ export function apply(ctx, config) {
             medTtftMs: 0,
             medTokPerSec: 0,
             medToolMs: 0,
+            medTtftTotalMs: 0,
+            medDecodeMs: 0,
             topTools: '—',
           })),
           report: '',
@@ -646,6 +825,8 @@ export function apply(ctx, config) {
           medTtftMs: Math.round(median(rows.map((row) => row.ttftMs))),
           medTokPerSec: Math.round(median(rows.map((row) => row.tokPerSec))),
           medToolMs: Math.round(median(rows.map((row) => row.toolMs))),
+          medTtftTotalMs: Math.round(median(rows.map((row) => row.ttftTotalMs))),
+          medDecodeMs: Math.round(median(rows.map((row) => row.decodeMs))),
           topTools: formatToolMix(mix, rows.length),
         })
       }
@@ -662,6 +843,25 @@ export function apply(ctx, config) {
             `every arm ran the same trajectory shape (${measured[0].medSteps} steps, ${measured[0].medToolCalls} tool calls): `
             + 'this task does not separate them by method — read the pass and latency columns, and give the task more room if you wanted to compare strategies',
           )
+        }
+      }
+
+      const at = nextRecordAt()
+      const unit = await openLedger(notes)
+      if (unit !== undefined) {
+        try {
+          // The key is time-ordered so history reads sort without parsing.
+          await unit.putRecord(LEDGER_TABLE, `${at}-${Math.random().toString(36).slice(2, 8)}`, {
+            at,
+            task,
+            repeat,
+            checked: args.check !== undefined,
+            plannedTrials,
+            ranTrials,
+            variants,
+          })
+        } catch (error) {
+          notes.add(`ledger write failed: ${String(error?.message ?? error)}`)
         }
       }
 
@@ -683,6 +883,98 @@ export function apply(ctx, config) {
       title: args.confirm === true
         ? `Bench ${args.variants?.length ?? 0} variants × ${args.repeat ?? 1}`
         : 'Bench plan (dry run)',
+      kind: 'other',
+      rawInput: args,
+    }),
+  })
+
+  ctx.tools.register({
+    name: 'bench_history',
+    description:
+      'List past bench_run results from the ledger, newest first, and report how each arm drifted '
+      + 'between runs of the same task. Use it to tell a durable difference from a busy hour: '
+      + 'generation throughput that holds while first-token latency moves was provider load, not the model.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: [],
+      properties: {
+        limit: { type: 'integer', description: 'How many past runs to show (default 10).' },
+        task: { type: 'string', description: 'Only runs whose task contains this text.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['totalRuns', 'shown', 'report'],
+        properties: {
+          totalRuns: { type: 'integer' },
+          shown: { type: 'integer' },
+          report: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.report }],
+    },
+
+    async execute(args) {
+      const limit = args.limit ?? 10
+      if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('bench_history: `limit` must be a positive integer')
+
+      const unit = await openLedger()
+      if (unit === undefined) {
+        return { totalRuns: 0, shown: 0, report: 'No ledger: the storage seam is not composed, so runs are not being recorded.' }
+      }
+
+      const snapshot = await unit.loadAll()
+      // Newest first, tie-broken on the record key so a shared millisecond
+      // still yields one stable order rather than the map's insertion order.
+      const all = Object.entries(snapshot.tables?.[LEDGER_TABLE] ?? {})
+        .filter(([, run]) => run !== null && typeof run === 'object')
+        .sort(([ka, a], [kb, b]) => (b.at ?? 0) - (a.at ?? 0) || kb.localeCompare(ka))
+        .map(([, run]) => run)
+      const matching = args.task === undefined ? all : all.filter((run) => String(run.task ?? '').includes(args.task))
+      const shown = matching.slice(0, limit)
+
+      if (shown.length === 0) {
+        return {
+          totalRuns: all.length,
+          shown: 0,
+          report: all.length === 0
+            ? 'The ledger is empty — no confirmed bench_run has been recorded yet.'
+            : `No recorded run matches ${JSON.stringify(args.task)} (${all.length} in the ledger).`,
+        }
+      }
+
+      const lines = [`${shown.length} of ${all.length} recorded runs, newest first.`, '']
+      lines.push('| when | task | variant | pass | tokens | llm ms | ttft ms | tok/s |')
+      lines.push('| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |')
+      for (const run of shown) {
+        for (const v of run.variants ?? []) {
+          lines.push(
+            `| ${localStamp(run.at)} | ${shorten(run.task)} | ${v.label} `
+            + `| ${v.checked > 0 ? `${v.passed}/${v.checked}` : '—'} | ${dash(v.medTokens)} `
+            + `| ${dash(v.medLlmMs)} | ${dash(v.medTtftMs)} | ${dash(v.medTokPerSec)} |`,
+          )
+        }
+      }
+
+      const drift = driftLines(matching)
+      if (drift.length > 0) {
+        lines.push('')
+        lines.push('**Drift since the previous run of the same task**')
+        lines.push('')
+        for (const line of drift) lines.push(`- ${line}`)
+        lines.push('')
+        lines.push('_Throughput that holds while first-token latency moves is provider load. Both moving together is a route or model change._')
+      }
+
+      return { totalRuns: all.length, shown: shown.length, report: lines.join('\n') }
+    },
+
+    presentCall: (args) => ({
+      card: 'generic',
+      title: 'Bench history',
       kind: 'other',
       rawInput: args,
     }),
