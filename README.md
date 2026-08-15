@@ -119,6 +119,36 @@ That line is the whole reason the ledger exists. One measurement cannot separate
 
 A dry run records nothing. Without the storage seam the run still completes and says it was not recorded.
 
+### The ablation axis
+
+Each variant takes `suppress`: a list of `agent/pre-step` context sources stripped from that arm's trials. It answers the question every harness user decides blind — *is this injected section worth its tokens?*
+
+```jsonc
+"variants": [
+  { "label": "full" },
+  { "label": "no-skills", "suppress": ["skill-catalog"] },
+  { "label": "no-agents", "suppress": ["agent-instructions"] },
+  { "label": "bare",      "suppress": ["skill-catalog", "agent-instructions"] }
+]
+```
+
+```
+**Context ablation**
+
+- `full` — full context
+- `no-skills` — suppressed skill-catalog: 1 message(s) stripped per run
+- `bare` — suppressed skill-catalog, agent-instructions: 2 message(s) stripped per run
+```
+
+The common kinds are `skill-catalog` (the available-skills reminder) and `agent-instructions` (the AGENTS.md / CLAUDE.md digest); a composition may inject others.
+
+Two properties matter more than the feature itself:
+
+- **A suppression that matches nothing is loud.** Ablation's failure mode is silent — no error, just an arm that quietly ran with full context and looked like evidence. When a requested kind strips zero messages, the report says so and names the kinds it actually saw, so a typo cannot masquerade as a null result.
+- **Only this run's children are touched.** The filter matches on the child's durable `parentSession`, not on a global flag, so a bench run never strips context from a concurrent session in another workspace.
+
+Pair it with `check`, or the numbers only show that less context is cheaper — which was never in doubt.
+
 ### When the task itself is the problem
 
 If every arm walks the same trajectory — same steps, same tool calls — the report says so outright. That table is easy to misread as "these models are equivalent", when it usually means the task left no room for them to differ: spell out a file path and every model degenerates to one `read`, and the run measures nothing but typing speed. Ambiguity is what makes strategies visible; a task with none has no discriminating power, whatever its table looks like.
@@ -133,7 +163,16 @@ Without it a run measures cost only, and the report says so. An arm that is thre
 
 Each variant takes `allow` (keep only these) and `deny` (remove these), so "does this model still succeed without a shell?" is a row rather than a guess.
 
-Question tools (`ask_user_question` by default, via the `denyTools` config) are denied in **every** trial: a one-shot bench child has no human behind it, so a question can only stall the trial and inflate its wall time — and an arm that stopped to ask never attempted the task, yet its row would sit in the same columns as an arm that finished one.
+Scoping is applied by filtering the assembled catalog, with a guard denying execution as a backstop. It is deliberately **not** `SubagentStartRequest.toolFilter`: that becomes a `tools.restrict()`, which masks global tools only and fails on scope-local names — and in a stock profile every interesting tool (`bash`, `pwsh`, `read`, `glob`, `todo_write`, `web_search`, `ask_user_question`) is registered by the *agent preset*, not globally. A restrict-based filter therefore cannot touch them.
+
+Three tools are denied in **every** trial by default (`denyTools`):
+
+- `ask_user_question` — a one-shot bench child has no human behind it, so a question can only stall the trial and inflate its wall time; an arm that stopped to ask never attempted the task, yet its row would sit in the same columns as an arm that finished one.
+- `bench_run` and `bench_history` — a trial is an ordinary agent and sees the whole catalog, including these. A child that starts its own matrix spends real money outside `maxTrials`, which caps one call and not a tree of them.
+
+This is a guard rail, not a prohibition. Comparing how well two models *drive* a benchmark is a real experiment, so naming a tool in an arm's `allow` lifts it out of the default deny — a stated intent beats a safe default, an unstated one does not. Allowing and denying the same name in one arm is rejected outright rather than silently resolved.
+
+A name that was never offered to a trial is reported per name, with the full offered catalog beside it — the check that catches `deny: ["bash"]` on a machine whose shell tool is `pwsh`.
 
 Aggregates are **medians and counts, never means**. Trajectory outcomes are closer to Bernoulli than Gaussian, and a mean over a bimodal sample reports a value no run produced. Below `repeat: 3` the report warns that the median columns are a single sample rather than a trend.
 
@@ -151,7 +190,6 @@ Aggregates are **medians and counts, never means**. Trajectory outcomes are clos
 
 - **Sequential trials.** Concurrency would pollute `llmMs` with queueing delay and make the wall-time columns incomparable.
 - **No preset axis.** `SubagentStartRequest` carries no preset override — children join their parent's preset — so that axis needs `ctx.agents.create()` instead of the subagent seam.
-- **No context-ablation axis** (suppressing `agent/pre-step` injections per arm) yet. The hook is proven to work by `$DSH_HOME/.agent-presets/anchored-standard/tool-bootstrap.mjs`.
 - **First-trial failures are fatal.** A bad provider name, model route, or depth budget fails the whole call rather than burning the matrix against the same fault. Later failures are recorded as notes and the run continues.
 - **A timed-out trial still reports its cost.** The tokens were spent; only `completed` and `outcome` mark it as unfinished.
 
@@ -170,7 +208,7 @@ That run also produced the tool's first genuine finding, which is the whole poin
 
 P1 added what the second live run showed was missing:
 
-- **Question tools denied by default.** Both arms of that run called `ask_user_question` — with no human behind a one-shot child, that is pure wall-time contamination, and it made the 5.8× latency gap unattributable.
+- **Question tools denied by default.** Both arms of that run called `ask_user_question` — with no human behind a one-shot child, that is pure wall-time contamination, and it made the 5.8× latency gap unattributable. (The first implementation went through `toolFilter` and, as a later run proved, never denied anything; see the ablation section.)
 - **`check` command.** That run could only conclude "flash is cheaper", never "flash is better", because nothing verified either arm's answer.
 - **Per-trial timeout**, after the earlier six-minute run spent five minutes on one broken route's retry backoff.
 - **Reporting fixes.** The tool-mix column was a run *total* sitting beside a *per-run* tool-call median — two units in one table. It is now per-run. Below `repeat: 3` the report also states that its "median" is a single sample.
@@ -179,7 +217,6 @@ A later run then compared two models on a task with real location work. Both pas
 
 ## Roadmap
 
-- **P2** — the context-ablation axis: suppress `agent/pre-step` injections per arm to price what each injected context section is actually worth.
 - **P3** — trajectory diff, a preset axis via `ctx.agents.create()`, and concurrency.
 
 ## License

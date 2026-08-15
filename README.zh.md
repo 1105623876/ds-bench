@@ -119,6 +119,36 @@ Ran 9/9 trials.
 
 dry run 不写台账。storage seam 缺失时运行照常完成，并明确告知没有被记录。
 
+### 消融轴
+
+每个变体都支持 `suppress`：一个 `agent/pre-step` 上下文来源的列表，这些注入会在该 arm 的试验里被剥掉。它回答的是每个 harness 用户天天在盲判的问题——*这段注入的上下文，值不值它占的 token？*
+
+```jsonc
+"variants": [
+  { "label": "full" },
+  { "label": "no-skills", "suppress": ["skill-catalog"] },
+  { "label": "no-agents", "suppress": ["agent-instructions"] },
+  { "label": "bare",      "suppress": ["skill-catalog", "agent-instructions"] }
+]
+```
+
+```
+**Context ablation**
+
+- `full` — full context
+- `no-skills` — suppressed skill-catalog: 1 message(s) stripped per run
+- `bare` — suppressed skill-catalog, agent-instructions: 2 message(s) stripped per run
+```
+
+常见的来源类型是 `skill-catalog`（可用技能提醒）和 `agent-instructions`（AGENTS.md / CLAUDE.md 摘要）；具体装配可能还会注入别的。
+
+有两条性质比这个功能本身更重要：
+
+- **匹配不到任何东西时会大声报错。** 消融的失败模式是静默的——不报错，只是某个 arm 悄悄带着完整上下文跑完，然后被当成证据。所以一旦请求的来源类型剥掉了 0 条消息，报告会明说，并列出它实际见到的类型，避免一个拼写错误伪装成"没有差异"的结论。
+- **只影响本次运行的子 agent。** 过滤依据是子会话持久化的 `parentSession`，不是一个全局开关，所以一次 bench 绝不会剥掉另一个工作区并发会话的上下文。
+
+要配合 `check` 一起用，否则这些数字只能说明"上下文越少越便宜"——而这件事从来没人怀疑过。
+
 ### 当问题出在任务本身
 
 如果所有 arm 走出完全相同的轨迹——步数相同、工具调用相同——报告会直接说出来。那样一张表很容易被读成"这几个模型能力相当"，但它通常只意味着任务没给它们分化的余地：把文件路径写死，任何模型都退化成一次 `read`，这一轮测的只剩打字速度。**歧义才是让策略显形的东西**；一个没有歧义的任务不具备判别力，无论它的表看起来多好看。
@@ -133,7 +163,16 @@ dry run 不写台账。storage seam 缺失时运行照常完成，并明确告�
 
 每个变体都支持 `allow`（只保留这些）和 `deny`（去掉这些），于是"这个模型没有 shell 还能不能做成"变成表里的一行，而不是靠猜。
 
-提问类工具（默认 `ask_user_question`，由 `denyTools` 配置）在**所有**试验里都被禁用：一次性的 bench 子 agent 背后没有人，提问只会把试验挂住、把墙钟时间灌水——而且一个跑去提问的 arm 根本没尝试任务，却会和一个老老实实做完的 arm 并排出现在同样的列里。
+收窄的实现方式是过滤已装配的工具目录，外加一道 guard 兜底拒绝执行。这里**刻意没有**用 `SubagentStartRequest.toolFilter`：它会变成 `tools.restrict()`，而后者只遮蔽全局工具、遇到 scope-local 名字直接失败——而在标准装配里，所有有意思的工具（`bash`、`pwsh`、`read`、`glob`、`todo_write`、`web_search`、`ask_user_question`）都是由 *agent preset* 注册的，不是全局注册的。基于 restrict 的过滤器根本碰不到它们。
+
+默认在**所有**试验里禁用三个工具（`denyTools` 可配）：
+
+- `ask_user_question` —— 一次性的 bench 子 agent 背后没有人，提问只会把试验挂住、把墙钟时间灌水；而且一个跑去提问的 arm 根本没尝试任务，却会和一个老老实实做完的 arm 并排出现在同样的列里。
+- `bench_run` 和 `bench_history` —— 试验本身就是一个普通 agent，能看到完整目录，包括这两个。子 agent 自己再开一个矩阵，花的是 `maxTrials` 管不到的钱——那个上限管的是单次调用，不是一棵调用树。
+
+这是护栏，不是禁令。"比较两个模型**驾驭** benchmark 的能力"是个正当实验，所以只要在某个 arm 的 `allow` 里点名，就能把该工具从默认 deny 里捞出来——**明确表达的意图压过安全默认，没表达的则不然**。同一个 arm 里既 allow 又 deny 同一个名字会直接报错，而不是悄悄替你决定。
+
+某个名字如果从没被提供给试验，会**逐名**报出来，并附上完整的可用目录——正是这条检查抓住了"在 shell 工具叫 `pwsh` 的机器上 `deny: [\"bash\"]`"这种情况。
 
 汇总口径是**中位数 + 计数，不用均值**。轨迹结果的分布更接近伯努利而不是高斯，对双峰样本取均值会报出一个任何一次运行都没产生过的数。`repeat` 小于 3 时，报告会明确提示那几列"中位数"只是单个样本、不构成趋势。
 
@@ -151,7 +190,6 @@ dry run 不写台账。storage seam 缺失时运行照常完成，并明确告�
 
 - **试验串行执行。** 并发会让排队延迟污染 `llmMs`，使墙钟时间列失去可比性。
 - **没有 preset 轴。** `SubagentStartRequest` 不带 preset 覆盖——子 agent 会 join 父 agent 的 preset——所以这条轴得绕开 subagent seam，改用 `ctx.agents.create()`。
-- **还没有 context 消融轴**（按 arm 抑制 `agent/pre-step` 注入）。钩子的可行性已被 `$DSH_HOME/.agent-presets/anchored-standard/tool-bootstrap.mjs` 证明。
 - **首个试验失败即致命。** provider 名字写错、模型路由不存在、递归深度超限属于装配问题，直接让整次调用失败，而不是拿同一个错误把整个矩阵烧完。之后的失败记为 note 并继续跑。
 - **超时的试验照样计入成本。** token 已经花掉了，只有 `completed` 和 `outcome` 会把它标成没做完。
 
@@ -170,7 +208,7 @@ P0，已于 2026-08-15 用一次真实的 4 试验运行（2 个 arm × repeat 2
 
 P1 补上的，正是第二次真实运行暴露出来的缺口：
 
-- **默认禁用提问类工具。** 那次两个 arm 都调了 `ask_user_question`——一次性子 agent 背后没有人，这纯粹是墙钟时间的污染，也让 5.8× 的延迟差距变得无法归因。
+- **默认禁用提问类工具。** 那次两个 arm 都调了 `ask_user_question`——一次性子 agent 背后没有人，这纯粹是墙钟时间的污染，也让 5.8× 的延迟差距变得无法归因。（第一版实现走的是 `toolFilter`，后来的运行证明它什么也没禁掉，见消融那一节。）
 - **`check` 命令。** 那次运行只能得出"flash 更便宜"，永远得不出"flash 更好"，因为没有任何东西验证过两边的答案。
 - **单试验超时**，起因是更早那次 6 分钟的运行里有 5 分钟耗在一条坏路由的重试退避上。
 - **报表口径修正。** 工具混用那列原本是多次运行的**总和**，却和旁边**单次**的工具调用中位数并排——一张表里两种单位。现在统一成每次运行。`repeat` 小于 3 时，报告也会声明那个"中位数"只是单个样本。
@@ -179,7 +217,6 @@ P1 补上的，正是第二次真实运行暴露出来的缺口：
 
 ## 路线图
 
-- **P2** —— context 消融轴：按 arm 抑制 `agent/pre-step` 注入，量化每一段注入上下文到底值不值它占的 token。
 - **P3** —— 轨迹 diff、经由 `ctx.agents.create()` 的 preset 轴、并发执行。
 
 ## 许可

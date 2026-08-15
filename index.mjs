@@ -27,7 +27,8 @@
  *    reports a value no run produced.
  *  - No preset axis: `SubagentStartRequest` has no preset override (children
  *    join their parent's preset), so that axis needs `ctx.agents.create()`.
- *  - No context-ablation axis yet.
+ *  - The ablation axis strips `agent/pre-step` context sources per arm, so
+ *    "is this injected section worth its tokens" is a row rather than a guess.
  *
  * Dependency-free on purpose: it is mounted by absolute path from outside the
  * profile, where bare specifiers like `@deepseek-ai/dsh-tools` do not resolve.
@@ -57,12 +58,22 @@ const DEFAULT_CHECK_TIMEOUT_MS = 60_000
 /**
  * Tools denied to every trial by default.
  *
- * A bench child is one-shot and has NO human behind it, so a question tool can
- * only stall the trial and inflate its wall time. Worse for the comparison: an
- * arm that stops to ask did not attempt the task, yet its row would sit in the
- * same columns as an arm that finished one.
+ * `ask_user_question`: a bench child is one-shot and has NO human behind it, so
+ * a question tool can only stall the trial and inflate its wall time. Worse for
+ * the comparison, an arm that stops to ask did not attempt the task, yet its row
+ * would sit in the same columns as an arm that finished one.
+ *
+ * `bench_run` / `bench_history`: a trial is an ordinary agent and sees the whole
+ * catalog — including these. A child that starts its own matrix spends real
+ * money outside the caller's `maxTrials` budget, which caps one call and not a
+ * tree of them.
+ *
+ * This default is a guard rail, not a prohibition: comparing how well two
+ * models DRIVE a benchmark is a real experiment, so naming a tool in an arm's
+ * `allow` lifts it out of this list. A stated intent beats a safe default; an
+ * unstated one does not.
  */
-const DEFAULT_DENY_TOOLS = ['ask_user_question']
+const DEFAULT_DENY_TOOLS = ['ask_user_question', 'bench_run', 'bench_history']
 
 /** Output bytes handed to the check command; enough to grep, small enough for an env var. */
 const CHECK_OUTPUT_LIMIT = 8192
@@ -180,6 +191,12 @@ function driftLines(runs) {
   return lines
 }
 
+/** `+1295ms` / `-852ms` — a signed duration that never renders as `+-852ms`. */
+function signedMs(ms) {
+  const n = Math.round(ms)
+  return n < 0 ? `${n}ms` : `+${n}ms`
+}
+
 /**
  * Split each slower arm's extra model time against the fastest arm into
  * waiting and generating.
@@ -207,12 +224,16 @@ function attributeSlowness(variants) {
     const extraGen = v.medDecodeMs - fastest.medDecodeMs
     const attributed = extraWait + extraGen
     if (attributed <= 0) continue
+    const total = `**${v.label}** spent ${v.medLlmMs - fastest.medLlmMs}ms more than \`${fastest.label}\`: `
+    // Percentages only mean something when both components point the same way.
+    // One arm waiting longer while GENERATING faster is a real and common
+    // pattern; reporting it as "292% waiting, 0% generating" was nonsense.
+    if (extraWait < 0 || extraGen < 0) {
+      lines.push(`${total}waiting ${signedMs(extraWait)}, generating ${signedMs(extraGen)} — the two move in opposite directions, so no split applies`)
+      continue
+    }
     const waitPct = Math.round((extraWait / attributed) * 100)
-    lines.push(
-      `**${v.label}** spent ${v.medLlmMs - fastest.medLlmMs}ms more than \`${fastest.label}\`: `
-      + `${Math.max(waitPct, 0)}% waiting (+${Math.round(extraWait)}ms), `
-      + `${Math.max(100 - waitPct, 0)}% generating (+${Math.round(extraGen)}ms)`,
-    )
+    lines.push(`${total}${waitPct}% waiting (${signedMs(extraWait)}), ${100 - waitPct}% generating (${signedMs(extraGen)})`)
   }
   return lines
 }
@@ -303,33 +324,108 @@ export function apply(ctx, config) {
   }
 
   /**
-   * Build the per-trial tool restriction.
+   * The trial currently in flight, or `undefined` between trials.
    *
-   * `tools.restrict()` fails loud on unknown names, so a deny entry naming a
-   * tool this composition never registered would fail every trial rather than
-   * the one arm that asked for it. Names are therefore intersected with the
-   * live registry first, and an empty result drops the filter entirely (an
-   * empty filter is itself rejected).
+   * Context ablation cannot be registered per child the way `toolFilter` can:
+   * the suppression has to be in place before the child's FIRST pre-step, and
+   * `start()` only resolves once that turn is already under way. Trials run
+   * sequentially, so one slot is enough — and the filter still checks the
+   * child's durable parentage, so a bench run never touches another session's
+   * context, not even a concurrent one in another workspace.
    */
-  const resolveToolFilter = (variant, notes) => {
-    const deny = [...new Set([...denyTools, ...(variant.deny ?? [])])].filter((toolName) => {
-      if (ctx.tools.get(toolName) !== undefined) return true
-      notes.add(`tool ${JSON.stringify(toolName)} is not registered; nothing to deny`)
-      return false
-    })
-    const allow = variant.allow
-    if (allow === undefined && deny.length === 0) return undefined
+  let activeTrial
 
-    const provider = ctx.subagents.getProvider(providerName)
-    if (provider !== undefined && provider.capabilities?.toolFilter !== true) {
-      notes.add(`provider ${JSON.stringify(providerName)} cannot scope child tools; ran with the full catalog`)
-      return undefined
-    }
-    return {
-      ...(allow === undefined ? {} : { allow }),
-      ...(deny.length === 0 ? {} : { deny }),
-    }
+  let filterWarned = false
+  const warnFilterOnce = (message) => {
+    if (filterWarned) return
+    filterWarned = true
+    try { ctx.logger.warn(message) } catch { /* logger optional */ }
   }
+
+  // Registered with `prepend: true` so this strip stays the OUTERMOST
+  // after-next transform: waterfall transforms apply in reverse registration
+  // order, and the injections being ablated (skill catalog, workspace
+  // instructions) are added by plugins that registered before this one.
+  ctx.on('agent/pre-step', async ({ agent }, next) => {
+    const decision = await next()
+    if (decision.kind === 'reject') return decision
+    try {
+      const trial = activeTrial
+      if (trial === undefined || !Array.isArray(decision.messages)) return decision
+      // Durable parentage, not a global flag: only children of THIS bench call.
+      if (agent?.session?.header?.parentSession !== trial.parentSessionId) return decision
+
+      const kept = []
+      for (const message of decision.messages) {
+        const kind = message?.source?.kind
+        if (typeof kind === 'string') trial.observed.add(kind)
+        if (typeof kind === 'string' && trial.suppress.has(kind)) trial.stripped += 1
+        else kept.push(message)
+      }
+      return kept.length === decision.messages.length ? decision : { ...decision, messages: kept }
+    } catch (error) {
+      // A filter bug must never eat a session's context.
+      warnFilterOnce(`${name}: pre-step ablation failed, keeping context: ${String(error?.message ?? error)}`)
+      return decision
+    }
+  }, { prepend: true })
+
+  /**
+   * Per-trial tool scoping, applied where it actually works.
+   *
+   * `SubagentStartRequest.toolFilter` is NOT usable here: it becomes a
+   * `tools.restrict()`, which masks GLOBAL tools only and fails on scope-local
+   * names — and in a stock profile every interesting tool (bash, pwsh, read,
+   * glob, todo, web, ask_user_question) is registered by the AGENT PRESET, not
+   * globally. A restrict-based filter therefore either fails every trial or,
+   * after intersecting with the global registry, silently narrows to nothing.
+   * The live run that exposed this reported `ask_user_question is not
+   * registered` while children had been calling it all along.
+   *
+   * Filtering the assembled catalog works regardless of where a tool was
+   * registered — it is how `anchored-standard`'s bootstrap narrows a session to
+   * one shell plus `read` — and a guard backstops it so a hallucinated call
+   * cannot execute a tool the prompt no longer offers.
+   */
+  const scopeFor = (agent) => {
+    const trial = activeTrial
+    if (trial === undefined) return undefined
+    if (agent?.session?.header?.parentSession !== trial.parentSessionId) return undefined
+    return trial
+  }
+
+  ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
+    const assembled = await next()
+    try {
+      const trial = scopeFor(context?.agent)
+      if (trial === undefined || (trial.allow === undefined && trial.deny.size === 0)) return assembled
+      if (!Array.isArray(assembled?.tools)) return assembled
+      for (const tool of assembled.tools) trial.offered.add(tool.name)
+      const kept = assembled.tools.filter((tool) => {
+        if (trial.allow !== undefined && !trial.allow.has(tool.name)) return false
+        return !trial.deny.has(tool.name)
+      })
+      if (kept.length === assembled.tools.length) return assembled
+      trial.hidden += assembled.tools.length - kept.length
+      return { ...assembled, tools: kept }
+    } catch (error) {
+      // Never brick a session over a bench filter.
+      warnFilterOnce(`${name}: catalog filter failed, exposing the full catalog: ${String(error?.message ?? error)}`)
+      return assembled
+    }
+  }, { prepend: true })
+
+  // Backstop: the catalog no longer advertises the tool, but a model may still
+  // name it from memory. Denying execution keeps the arm honest.
+  ctx.tools.guard((execution) => {
+    const trial = scopeFor(execution?.agent)
+    if (trial === undefined) return undefined
+    if (trial.allow !== undefined && !trial.allow.has(execution.name)) {
+      return `dsh-bench: ${execution.name} is outside this trial's allowed tool set`
+    }
+    if (trial.deny.has(execution.name)) return `dsh-bench: ${execution.name} is denied for this trial`
+    return undefined
+  })
 
   /**
    * Fold one settled child's durable log into the trial row. Every optional
@@ -472,7 +568,7 @@ export function apply(ctx, config) {
    * without a deadline a single wedged route can hold the matrix open (a broken
    * provider spent five of one six-minute run on retry backoff alone).
    */
-  const runTrial = async (variant, task, parent, callerSignal, toolFilter) => {
+  const runTrial = async (variant, task, parent, callerSignal, observed, offered) => {
     const agentOptions = {}
     if (variant.provider !== undefined) agentOptions.provider = variant.provider
     if (variant.model !== undefined) agentOptions.model = variant.model
@@ -489,6 +585,22 @@ export function apply(ctx, config) {
       controller.abort(new Error(`bench trial exceeded ${trialTimeoutMs}ms`))
     }, trialTimeoutMs)
 
+    // Armed before start(): the child's first pre-step can fire before the
+    // returned promise settles.
+    activeTrial = {
+      parentSessionId: parent.session?.id,
+      suppress: new Set(variant.suppress ?? []),
+      allow: variant.allow === undefined ? undefined : new Set([...variant.allow]),
+      // An explicit `allow` entry overrides the deployment's default deny —
+      // opting back into a guarded tool is exactly what `allow` is for. A name
+      // in this arm's own `deny` is a contradiction and was rejected upfront.
+      deny: new Set([...denyTools, ...(variant.deny ?? [])].filter((n) => !(variant.allow ?? []).includes(n))),
+      observed,
+      offered,
+      stripped: 0,
+      hidden: 0,
+    }
+
     let run
     try {
       run = await ctx.subagents.start(providerName, {
@@ -497,12 +609,13 @@ export function apply(ctx, config) {
         parent,
         signal: controller.signal,
         ...(Object.keys(agentOptions).length > 0 ? { agentOptions } : {}),
-        ...(toolFilter === undefined ? {} : { toolFilter }),
       })
     } catch (error) {
       clearTimeout(timer)
       callerSignal.removeEventListener('abort', relay)
-      if (timedOut) return { run: undefined, result: undefined, timedOut: true }
+      const stripped = activeTrial?.stripped ?? 0
+      activeTrial = undefined
+      if (timedOut) return { run: undefined, result: undefined, timedOut: true, stripped, hidden: 0 }
       throw error
     }
 
@@ -513,10 +626,11 @@ export function apply(ctx, config) {
         if (timedOut) return undefined
         throw error
       })
-      return { run, result, timedOut }
+      return { run, result, timedOut, stripped: activeTrial?.stripped ?? 0, hidden: activeTrial?.hidden ?? 0 }
     } finally {
       clearTimeout(timer)
       callerSignal.removeEventListener('abort', relay)
+      activeTrial = undefined
       await run.dispose()
     }
   }
@@ -572,6 +686,20 @@ export function apply(ctx, config) {
     lines.push('')
     lines.push('_`llm ms` splits into `ttft ms` (waiting on the provider) and `tok/s` (generation throughput): at comparable token volume, a gap in the first is mostly queueing, a gap in the second is mostly the model. `tool ms` is wall time spent inside tools, outside the model entirely._')
 
+    const ablated = value.variants.filter((v) => v.suppress.length > 0)
+    if (ablated.length > 0) {
+      lines.push('')
+      lines.push('**Context ablation**')
+      lines.push('')
+      for (const v of value.variants) {
+        lines.push(v.suppress.length === 0
+          ? `- \`${v.label}\` — full context`
+          : `- \`${v.label}\` — suppressed ${v.suppress}: ${v.medSuppressed} message(s) stripped per run`)
+      }
+      lines.push('')
+      lines.push('_A suppressed arm that stripped 0 messages ran with FULL context; the notes below name the source kinds actually seen._')
+    }
+
     const attribution = attributeSlowness(value.variants)
     if (attribution.length > 0) {
       lines.push('')
@@ -621,12 +749,23 @@ export function apply(ctx, config) {
               allow: {
                 type: 'array',
                 items: { type: 'string' },
-                description: 'Keep ONLY these tools for this arm — the tool-surface axis.',
+                description:
+                  'Keep ONLY these tools for this arm — the tool-surface axis. Naming a tool here also '
+                  + 'lifts it out of the deployment default deny (e.g. to measure an agent driving bench_run itself).',
               },
               deny: {
                 type: 'array',
                 items: { type: 'string' },
                 description: 'Remove these tools for this arm, on top of the always-denied question tools.',
+              },
+              suppress: {
+                type: 'array',
+                items: { type: 'string' },
+                description:
+                  'Strip these agent/pre-step context sources for this arm — the ablation axis. '
+                  + 'Typical kinds: "skill-catalog" (the available-skills reminder) and '
+                  + '"agent-instructions" (the AGENTS.md/CLAUDE.md digest). The report states how many '
+                  + 'messages were actually stripped, and names the kinds it saw when none matched.',
               },
             },
           },
@@ -670,7 +809,8 @@ export function apply(ctx, config) {
               required: [
                 'label', 'provider', 'model', 'runs', 'completed', 'checked', 'passed',
                 'outcomes', 'medSteps', 'medToolCalls', 'medTokens', 'medLlmMs',
-                'medTtftMs', 'medTokPerSec', 'medToolMs', 'medTtftTotalMs', 'medDecodeMs', 'topTools',
+                'medTtftMs', 'medTokPerSec', 'medToolMs', 'medTtftTotalMs', 'medDecodeMs',
+                'suppress', 'medSuppressed', 'topTools',
               ],
               properties: {
                 label: { type: 'string' },
@@ -690,6 +830,8 @@ export function apply(ctx, config) {
                 medToolMs: { type: 'integer' },
                 medTtftTotalMs: { type: 'integer' },
                 medDecodeMs: { type: 'integer' },
+                suppress: { type: 'string' },
+                medSuppressed: { type: 'integer' },
                 topTools: { type: 'string' },
               },
             },
@@ -710,6 +852,10 @@ export function apply(ctx, config) {
       for (const variant of args.variants) {
         if (labels.has(variant.label)) throw new Error(`bench_run: duplicate variant label ${JSON.stringify(variant.label)}`)
         labels.add(variant.label)
+        const contradiction = (variant.allow ?? []).filter((n) => (variant.deny ?? []).includes(n))
+        if (contradiction.length > 0) {
+          throw new Error(`bench_run: variant ${JSON.stringify(variant.label)} both allows and denies ${contradiction.map((n) => JSON.stringify(n)).join(', ')}`)
+        }
       }
 
       const repeat = args.repeat ?? 1
@@ -748,6 +894,8 @@ export function apply(ctx, config) {
             medToolMs: 0,
             medTtftTotalMs: 0,
             medDecodeMs: 0,
+            suppress: (variant.suppress ?? []).join(', '),
+            medSuppressed: 0,
             topTools: '—',
           })),
           report: '',
@@ -767,9 +915,12 @@ export function apply(ctx, config) {
 
       const cwd = parent.session?.header?.cwd
       const variants = []
+      /** Every `agent/pre-step` source kind this run saw, for diagnosing a suppression that matched nothing. */
+      const observedKinds = new Set()
+      /** Every tool name offered to a trial, for diagnosing an allow/deny that matched nothing. */
+      const offeredTools = new Set()
       let ranTrials = 0
       for (const variant of args.variants) {
-        const toolFilter = resolveToolFilter(variant, notes)
         const rows = []
         const checks = []
         for (let attempt = 0; attempt < repeat; attempt += 1) {
@@ -779,7 +930,7 @@ export function apply(ctx, config) {
           }
           let settled
           try {
-            settled = await runTrial(variant, task, parent, exec.signal, toolFilter)
+            settled = await runTrial(variant, task, parent, exec.signal, observedKinds, offeredTools)
           } catch (error) {
             // The first failure is a composition problem (bad provider name, bad
             // model route, depth budget), not a flaky trial: fail loud rather
@@ -790,10 +941,16 @@ export function apply(ctx, config) {
           }
           ranTrials += 1
           if (settled.run === undefined) {
-            rows.push({ stopReason: 'error', timedOut: true, steps: 0, toolCalls: 0, tokens: 0, llmMs: 0, toolMix: new Map(), output: '' })
+            rows.push({
+              stopReason: 'error', timedOut: true, steps: 0, toolCalls: 0, tokens: 0, llmMs: 0,
+              ttftMs: 0, ttftTotalMs: 0, decodeMs: 0, tokPerSec: 0, toolMs: 0,
+              suppressed: settled.stripped ?? 0, hidden: settled.hidden ?? 0, toolMix: new Map(), output: '',
+            })
             continue
           }
           const row = collect(settled.run, settled.result, settled.timedOut, notes)
+          row.suppressed = settled.stripped ?? 0
+          row.hidden = settled.hidden ?? 0
           rows.push(row)
           if (args.check !== undefined) {
             checks.push(await runCheck(args.check, row, variant, attempt, cwd, notes))
@@ -809,11 +966,39 @@ export function apply(ctx, config) {
         if (failing.length > 0) {
           notes.add(`variant ${variant.label}: ${failing.length} check failure(s) — ${failing[0].detail}`)
         }
+        // Ablation fails SILENTLY when a kind never matches — no error, just an
+        // arm that quietly ran with full context — so the mismatch is surfaced
+        // alongside the kinds actually seen.
+        // Same silent-failure risk as ablation: a misspelled tool name would
+        // otherwise leave the arm running the full catalog while its label
+        // claims otherwise.
+        // Per NAME, not per arm: the default deny hides something in almost
+        // every run, which would mask a typo in the caller's own list.
+        const scoped = [...(variant.allow ?? []), ...(variant.deny ?? [])]
+        const missing = scoped.filter((toolName) => !offeredTools.has(toolName))
+        if (missing.length > 0 && rows.length > 0) {
+          notes.add(
+            `variant ${variant.label}: ${missing.map((n) => JSON.stringify(n)).join(', ')} was never offered to a trial, `
+            + `so scoping it changed nothing. Tools offered this run: ${offeredTools.size > 0 ? [...offeredTools].sort().join(', ') : '(none seen)'}`,
+          )
+        }
+
+        const requested = variant.suppress ?? []
+        const strippedTotal = rows.reduce((sum, row) => sum + (row.suppressed ?? 0), 0)
+        if (requested.length > 0 && strippedTotal === 0 && rows.length > 0) {
+          notes.add(
+            `variant ${variant.label}: suppression of ${requested.map((k) => JSON.stringify(k)).join(', ')} stripped NOTHING — `
+            + `this arm ran with full context. Source kinds seen this run: ${observedKinds.size > 0 ? [...observedKinds].join(', ') : '(none)'}`,
+          )
+        }
+
         variants.push({
           label: variant.label,
           provider: variant.provider ?? inherited.provider ?? '(inherit)',
           model: variant.model ?? inherited.model ?? '(inherit)',
           runs: rows.length,
+          suppress: requested.join(', '),
+          medSuppressed: median(rows.map((row) => row.suppressed ?? 0)),
           completed: rows.filter((row) => row.stopReason === 'completed').length,
           checked: ranChecks.length,
           passed: ranChecks.filter((check) => check.pass).length,
