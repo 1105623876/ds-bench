@@ -2,7 +2,9 @@
 
 **English** · [中文](./README.zh.md)
 
-Run one task across several model/config variants in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and compare the trajectories side by side.
+**Run one task across several models, tool surfaces, or context configurations, and get back one table: which arm actually passed, what each cost, and where a slower arm's time went.** It also tells you when the comparison proved nothing — a task every arm solves identically measures typing speed, not capability.
+
+Built for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
 
 The plugin registers two tools: `bench_run` to measure, `bench_history` to compare against past runs. Each trial is a fresh one-shot `spawn` subagent that sees **only** the task text — no parent history — so the arms are comparable.
 
@@ -214,6 +216,20 @@ P1 added what the second live run showed was missing:
 - **Reporting fixes.** The tool-mix column was a run *total* sitting beside a *per-run* tool-call median — two units in one table. It is now per-run. Below `repeat: 3` the report also states that its "median" is a single sample.
 
 A later run then compared two models on a task with real location work. Both passed 3/3 with **identical** steps and tool calls and token counts within 6%, differing only in wall time — which raised the question `llmMs` could not answer, and produced the ttft/throughput split and the discriminating-power warning above. It also retired an earlier hypothesis: one arm's heavy shell exploration in the very first run never reproduced, and was a single unreplicated sample rather than a strategy.
+
+### What is verified, and how
+
+Every feature here was written against a live run, but not every path has fired in one. Failure paths are covered by the mock suite only, which is stated rather than glossed:
+
+| capability | status |
+| --- | --- |
+| subagent trials, metric folding, report rendering | **live** |
+| `check` pass/fail, ledger write, `bench_history` drift | **live** |
+| ttft / throughput / tool-time split, attribution | **live**, including the opposite-sign case |
+| context ablation (`suppress`) | **live** — 3 messages stripped per run |
+| "matched nothing" diagnostics for both axes | **live** — caught a `skill-catalog` kind this composition never injects, and a `deny: ["bash"]` on a machine whose shell is `pwsh` |
+| tool scoping (`allow` / `deny`) | **executed live** (`pwsh` was in the pre-filter catalog and denied), but no run has yet shown it *changing behaviour*: the task used no shell either way. A task that requires one would settle it. |
+| per-trial timeout, check failure, missing seams, provider without the capability | **mock only** — no live run has hit them |
 
 ## Roadmap
 
