@@ -60,14 +60,38 @@ The plugin is loaded from outside the profile, so it sits outside the HMR watch 
 ```
 Ran 9/9 trials.
 
-| variant  | provider/model             | runs | pass | completed | outcome | steps | tool calls | tokens | llm ms | tool mix /run |
-| ---      | ---                        | ---: | ---: | ---:      | ---     | ---:  | ---:       | ---:   | ---:   | ---           |
-| pro      | deepseek/deepseek-v4-pro   | 3    | 3/3  | 3/3       | ok      | 7     | 8          | 24448  | 8124   | glob×3, read×2, grep×1 |
-| flash    | deepseek/deepseek-v4-flash | 3    | 3/3  | 3/3       | ok      | 4     | 4          | 11047  | 3011   | read×3, glob×1 |
-| no-shell | deepseek/deepseek-v4-flash | 3    | 1/3  | 3/3       | ok      | 6     | 7          | 15220  | 5340   | read×5, glob×2 |
+**Outcome**
+
+| variant  | provider/model             | runs | pass | completed | outcome |
+| ---      | ---                        | ---: | ---: | ---:      | ---     |
+| pro      | deepseek/deepseek-v4-pro   | 3    | 3/3  | 3/3       | ok      |
+| flash    | deepseek/deepseek-v4-flash | 3    | 3/3  | 3/3       | ok      |
+| no-shell | deepseek/deepseek-v4-flash | 3    | 1/3  | 3/3       | ok      |
+
+**Cost & latency** — medians across runs
+
+| variant  | steps | tool calls | tokens | llm ms | ttft ms | tok/s | tool ms | tool mix /run |
+| ---      | ---:  | ---:       | ---:   | ---:   | ---:    | ---:  | ---:    | ---           |
+| pro      | 7     | 8          | 24448  | 8124   | 620     | 96    | 1180    | glob×3, read×2, grep×1 |
+| flash    | 4     | 4          | 11047  | 3011   | 450     | 198   | 640     | read×3, glob×1 |
+| no-shell | 6     | 7          | 15220  | 5340   | 470     | 191   | 910     | read×5, glob×2 |
 ```
 
 There is no UI: `bench_run` is a model-facing tool, so you invoke it by asking the agent for it in the composer.
+
+### Why an arm is slow, not just that it is
+
+`llm ms` alone cannot tell waiting from generating, and the two have opposite fixes. It is therefore split using the harness's own figures:
+
+- **`ttft ms`** — mean first-token latency per step. A gap here at comparable token volume is provider queueing: a different gateway or a different hour may erase it.
+- **`tok/s`** — decode throughput. A gap here is the model itself, and no amount of retrying will change it.
+- **`tool ms`** — wall time inside tools, outside the model entirely.
+
+A measured `0` renders as `—`: no real trial costs zero tokens or waits zero milliseconds, so a literal zero means "not measured", never "instant".
+
+### When the task itself is the problem
+
+If every arm walks the same trajectory — same steps, same tool calls — the report says so outright. That table is easy to misread as "these models are equivalent", when it usually means the task left no room for them to differ: spell out a file path and every model degenerates to one `read`, and the run measures nothing but typing speed. Ambiguity is what makes strategies visible; a task with none has no discriminating power, whatever its table looks like.
 
 ### Cost is not quality
 
@@ -120,6 +144,8 @@ P1 added what the second live run showed was missing:
 - **`check` command.** That run could only conclude "flash is cheaper", never "flash is better", because nothing verified either arm's answer.
 - **Per-trial timeout**, after the earlier six-minute run spent five minutes on one broken route's retry backoff.
 - **Reporting fixes.** The tool-mix column was a run *total* sitting beside a *per-run* tool-call median — two units in one table. It is now per-run. Below `repeat: 3` the report also states that its "median" is a single sample.
+
+A later run then compared two models on a task with real location work. Both passed 3/3 with **identical** steps and tool calls and token counts within 6%, differing only in wall time — which raised the question `llmMs` could not answer, and produced the ttft/throughput split and the discriminating-power warning above. It also retired an earlier hypothesis: one arm's heavy shell exploration in the very first run never reproduced, and was a single unreplicated sample rather than a strategy.
 
 ## Roadmap
 

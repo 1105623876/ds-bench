@@ -60,14 +60,38 @@ dsh --profile web --patch /path/to/ds-bench/bench.patch.yml --dump-config
 ```
 Ran 9/9 trials.
 
-| variant  | provider/model             | runs | pass | completed | outcome | steps | tool calls | tokens | llm ms | tool mix /run |
-| ---      | ---                        | ---: | ---: | ---:      | ---     | ---:  | ---:       | ---:   | ---:   | ---           |
-| pro      | deepseek/deepseek-v4-pro   | 3    | 3/3  | 3/3       | ok      | 7     | 8          | 24448  | 8124   | glob×3, read×2, grep×1 |
-| flash    | deepseek/deepseek-v4-flash | 3    | 3/3  | 3/3       | ok      | 4     | 4          | 11047  | 3011   | read×3, glob×1 |
-| no-shell | deepseek/deepseek-v4-flash | 3    | 1/3  | 3/3       | ok      | 6     | 7          | 15220  | 5340   | read×5, glob×2 |
+**Outcome**
+
+| variant  | provider/model             | runs | pass | completed | outcome |
+| ---      | ---                        | ---: | ---: | ---:      | ---     |
+| pro      | deepseek/deepseek-v4-pro   | 3    | 3/3  | 3/3       | ok      |
+| flash    | deepseek/deepseek-v4-flash | 3    | 3/3  | 3/3       | ok      |
+| no-shell | deepseek/deepseek-v4-flash | 3    | 1/3  | 3/3       | ok      |
+
+**Cost & latency** — medians across runs
+
+| variant  | steps | tool calls | tokens | llm ms | ttft ms | tok/s | tool ms | tool mix /run |
+| ---      | ---:  | ---:       | ---:   | ---:   | ---:    | ---:  | ---:    | ---           |
+| pro      | 7     | 8          | 24448  | 8124   | 620     | 96    | 1180    | glob×3, read×2, grep×1 |
+| flash    | 4     | 4          | 11047  | 3011   | 450     | 198   | 640     | read×3, glob×1 |
+| no-shell | 6     | 7          | 15220  | 5340   | 470     | 191   | 910     | read×5, glob×2 |
 ```
 
 没有界面：`bench_run` 是给模型调的工具，在输入框里用自然语言让 agent 调它即可。
+
+### 不只是"慢"，而是慢在哪
+
+`llm ms` 分不清"在等"和"在生成"，而这两者的解法完全相反。所以它被拆开了，用的还是 harness 自己的数：
+
+- **`ttft ms`** —— 每步首 token 的平均延迟。token 量相当的前提下这里有差距，就是 provider 排队：换个网关、换个时段可能就没了。
+- **`tok/s`** —— 解码吞吐。这里有差距就是模型本身，重试多少次都没用。
+- **`tool ms`** —— 花在工具内部的墙钟时间，完全在模型之外。
+
+测量值为 0 时渲染成 `—`：真实试验不可能花 0 token、不可能等 0 毫秒出首 token，所以字面的 0 只意味着"没测到"，绝不是"瞬间完成"。
+
+### 当问题出在任务本身
+
+如果所有 arm 走出完全相同的轨迹——步数相同、工具调用相同——报告会直接说出来。那样一张表很容易被读成"这几个模型能力相当"，但它通常只意味着任务没给它们分化的余地：把文件路径写死，任何模型都退化成一次 `read`，这一轮测的只剩打字速度。**歧义才是让策略显形的东西**；一个没有歧义的任务不具备判别力，无论它的表看起来多好看。
 
 ### 成本不等于质量
 
@@ -120,6 +144,8 @@ P1 补上的，正是第二次真实运行暴露出来的缺口：
 - **`check` 命令。** 那次运行只能得出"flash 更便宜"，永远得不出"flash 更好"，因为没有任何东西验证过两边的答案。
 - **单试验超时**，起因是更早那次 6 分钟的运行里有 5 分钟耗在一条坏路由的重试退避上。
 - **报表口径修正。** 工具混用那列原本是多次运行的**总和**，却和旁边**单次**的工具调用中位数并排——一张表里两种单位。现在统一成每次运行。`repeat` 小于 3 时，报告也会声明那个"中位数"只是单个样本。
+
+再后来一轮对比换成了带真实定位环节的任务。两个模型都 3/3 通过，**步数和工具调用完全相同**、token 差距在 6% 以内，只有墙钟时间有差别——这提出了 `llmMs` 回答不了的问题，于是有了上面的 ttft/吞吐拆分和判别力警告。那一轮同时也淘汰了一个假设：最早那次运行里某个 arm 的大量 shell 探索始终没有复现，它是一个未经重复验证的单样本，而不是一种策略。
 
 ## 路线图
 

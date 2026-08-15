@@ -92,6 +92,15 @@ function formatToolMix(counts, runs) {
   return entries.length > 4 ? `${shown.join(', ')}, …` : shown.join(', ')
 }
 
+/**
+ * Render a measured zero as `—`. A real trial cannot cost 0 tokens or wait 0ms
+ * for its first token, so a literal `0` in those columns means "not measured"
+ * and should not read as "instant".
+ */
+function dash(n) {
+  return n === 0 ? '—' : String(n)
+}
+
 /** `error×2` — non-`completed` stop reasons, so a failure is legible as a kind, not just a low count. */
 function formatOutcomes(rows) {
   const bad = new Map()
@@ -177,6 +186,9 @@ export function apply(ctx, config) {
       toolCalls: 0,
       tokens: 0,
       llmMs: 0,
+      ttftMs: 0,
+      tokPerSec: 0,
+      toolMs: 0,
       toolMix: new Map(),
       output: '',
     }
@@ -204,6 +216,14 @@ export function apply(ctx, config) {
         else {
           row.steps = stats.steps
           row.llmMs = stats.llmMs
+          row.toolMs = stats.toolMs
+          // `llmMs` alone cannot say WHY an arm is slow: waiting and generating
+          // are different problems with opposite fixes. Splitting the harness's
+          // own ttft/decode figures separates provider queueing (ttft) from
+          // model throughput (tok/s), so "2.5x slower at equal token volume"
+          // becomes a diagnosis instead of an observation.
+          if (stats.ttftSteps > 0) row.ttftMs = stats.ttftMs / stats.ttftSteps
+          if (stats.decodeMs > 0) row.tokPerSec = (stats.decodeTokens / stats.decodeMs) * 1000
         }
       } catch (error) {
         notes.add(`sessionStats unavailable: ${String(error?.message ?? error)}`)
@@ -351,23 +371,41 @@ export function apply(ctx, config) {
 
     const checked = value.variants.some((v) => v.checked > 0)
     lines.push(`Ran **${value.ranTrials}/${value.plannedTrials}** trials.`)
+
+    // Two tables rather than fourteen columns: quality and cost answer
+    // different questions, and a row that wraps is a row nobody reads.
     lines.push('')
-    lines.push(`| variant | provider/model | runs |${checked ? ' pass |' : ''} completed | outcome | steps | tool calls | tokens | llm ms | tool mix /run |`)
-    lines.push(`| --- | --- | ---: |${checked ? ' ---: |' : ''} ---: | --- | ---: | ---: | ---: | ---: | --- |`)
+    lines.push('**Outcome**')
+    lines.push('')
+    lines.push(`| variant | provider/model | runs |${checked ? ' pass |' : ''} completed | outcome |`)
+    lines.push(`| --- | --- | ---: |${checked ? ' ---: |' : ''} ---: | --- |`)
     for (const v of value.variants) {
       lines.push(
         `| ${v.label} | ${v.provider}/${v.model} | ${v.runs} |`
         + `${checked ? ` ${v.checked > 0 ? `${v.passed}/${v.checked}` : '—'} |` : ''}`
-        + ` ${v.completed}/${v.runs} | ${v.outcomes} | ${v.medSteps} | ${v.medToolCalls} `
-        + `| ${v.medTokens} | ${v.medLlmMs} | ${v.topTools} |`,
+        + ` ${v.completed}/${v.runs} | ${v.outcomes} |`,
       )
     }
     lines.push('')
     lines.push(
       checked
-        ? '_`pass` is the check command\'s verdict — the only quality signal here. `completed` means the child finished its turn, not that it did the task right. Other columns are medians across runs._'
-        : '_Medians across runs. `completed` means the child finished its turn, NOT that it did the task correctly — pass a `check` command to measure that._',
+        ? '_`pass` is the check command\'s verdict — the only quality signal here. `completed` means the child finished its turn, not that it did the task right._'
+        : '_`completed` means the child finished its turn, NOT that it did the task correctly — pass a `check` command to measure that._',
     )
+
+    lines.push('')
+    lines.push('**Cost & latency** — medians across runs')
+    lines.push('')
+    lines.push('| variant | steps | tool calls | tokens | llm ms | ttft ms | tok/s | tool ms | tool mix /run |')
+    lines.push('| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |')
+    for (const v of value.variants) {
+      lines.push(
+        `| ${v.label} | ${v.medSteps} | ${v.medToolCalls} | ${dash(v.medTokens)} | ${dash(v.medLlmMs)} `
+        + `| ${dash(v.medTtftMs)} | ${dash(v.medTokPerSec)} | ${v.medToolMs} | ${v.topTools} |`,
+      )
+    }
+    lines.push('')
+    lines.push('_`llm ms` splits into `ttft ms` (waiting on the provider) and `tok/s` (generation throughput): at comparable token volume, a gap in the first is queueing, a gap in the second is the model. `tool ms` is wall time spent inside tools, outside the model entirely._')
     if (value.notes.length > 0) {
       lines.push('')
       for (const note of value.notes) lines.push(`- ⚠ ${note}`)
@@ -456,7 +494,8 @@ export function apply(ctx, config) {
               additionalProperties: false,
               required: [
                 'label', 'provider', 'model', 'runs', 'completed', 'checked', 'passed',
-                'outcomes', 'medSteps', 'medToolCalls', 'medTokens', 'medLlmMs', 'topTools',
+                'outcomes', 'medSteps', 'medToolCalls', 'medTokens', 'medLlmMs',
+                'medTtftMs', 'medTokPerSec', 'medToolMs', 'topTools',
               ],
               properties: {
                 label: { type: 'string' },
@@ -471,6 +510,9 @@ export function apply(ctx, config) {
                 medToolCalls: { type: 'integer' },
                 medTokens: { type: 'integer' },
                 medLlmMs: { type: 'integer' },
+                medTtftMs: { type: 'integer' },
+                medTokPerSec: { type: 'integer' },
+                medToolMs: { type: 'integer' },
                 topTools: { type: 'string' },
               },
             },
@@ -524,6 +566,9 @@ export function apply(ctx, config) {
             medToolCalls: 0,
             medTokens: 0,
             medLlmMs: 0,
+            medTtftMs: 0,
+            medTokPerSec: 0,
+            medToolMs: 0,
             topTools: '—',
           })),
           report: '',
@@ -598,8 +643,26 @@ export function apply(ctx, config) {
           medToolCalls: median(rows.map((row) => row.toolCalls)),
           medTokens: median(rows.map((row) => row.tokens)),
           medLlmMs: Math.round(median(rows.map((row) => row.llmMs))),
+          medTtftMs: Math.round(median(rows.map((row) => row.ttftMs))),
+          medTokPerSec: Math.round(median(rows.map((row) => row.tokPerSec))),
+          medToolMs: Math.round(median(rows.map((row) => row.toolMs))),
           topTools: formatToolMix(mix, rows.length),
         })
+      }
+
+      // When every arm walks the same trajectory, the task did not separate
+      // them BY METHOD — it only timed them. Saying so matters because an
+      // identical-shape table is easily misread as "these models are
+      // equivalent", when it usually means the task left no room to differ.
+      const measured = variants.filter((v) => v.runs > 0)
+      if (measured.length > 1) {
+        const shape = `${measured[0].medSteps}/${measured[0].medToolCalls}`
+        if (measured.every((v) => `${v.medSteps}/${v.medToolCalls}` === shape)) {
+          notes.add(
+            `every arm ran the same trajectory shape (${measured[0].medSteps} steps, ${measured[0].medToolCalls} tool calls): `
+            + 'this task does not separate them by method — read the pass and latency columns, and give the task more room if you wanted to compare strategies',
+          )
+        }
       }
 
       const value = {
