@@ -49,25 +49,39 @@ The plugin is loaded from outside the profile, so it sits outside the HMR watch 
   "variants": [
     { "label": "pro" },                                       // inherits the caller's route
     { "label": "flash", "model": "deepseek-v4-flash" },
-    { "label": "flash-capped", "model": "deepseek-v4-flash", "maxTokens": 1024 }
+    { "label": "no-shell", "model": "deepseek-v4-flash", "deny": ["bash", "pwsh"] }
   ],
   "repeat": 3,
+  "check": ["node", "verify-scripts.mjs"],
   "confirm": true
 }
 ```
 
 ```
-Ran 6/6 trials.
+Ran 9/9 trials.
 
-| variant | provider/model | runs | completed | steps | tool calls | tokens | llm ms | tool mix |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| pro   | deepseek/deepseek-v4-pro   | 2 | 2/2 | 7 | 8 | 24448 | 8124 | glob×6, read×4, grep×2 |
-| flash | deepseek/deepseek-v4-flash | 2 | 2/2 | 4 | 4 | 11047 | 3011 | read×3, glob×2 |
+| variant  | provider/model             | runs | pass | completed | outcome | steps | tool calls | tokens | llm ms | tool mix /run |
+| ---      | ---                        | ---: | ---: | ---:      | ---     | ---:  | ---:       | ---:   | ---:   | ---           |
+| pro      | deepseek/deepseek-v4-pro   | 3    | 3/3  | 3/3       | ok      | 7     | 8          | 24448  | 8124   | glob×3, read×2, grep×1 |
+| flash    | deepseek/deepseek-v4-flash | 3    | 3/3  | 3/3       | ok      | 4     | 4          | 11047  | 3011   | read×3, glob×1 |
+| no-shell | deepseek/deepseek-v4-flash | 3    | 1/3  | 3/3       | ok      | 6     | 7          | 15220  | 5340   | read×5, glob×2 |
 ```
 
 There is no UI: `bench_run` is a model-facing tool, so you invoke it by asking the agent for it in the composer.
 
-Aggregates are **medians and a completion count, never means**. Trajectory outcomes are closer to Bernoulli than Gaussian, and a mean over a bimodal sample reports a value no run produced.
+### Cost is not quality
+
+`completed` means the child finished its turn — **not** that it did the task correctly. The `check` command is the only quality signal here: an argv (never shell-interpreted; pass your own shell if you want one) run in the workspace after each trial, where exit 0 is a pass. It receives the trial's final text in `$DSH_BENCH_OUTPUT`, plus `$DSH_BENCH_LABEL`, `$DSH_BENCH_RUN`, and `$DSH_BENCH_STOP_REASON`.
+
+Without it a run measures cost only, and the report says so. An arm that is three times cheaper while failing its check is not the cheaper arm — it is the wrong one.
+
+### Tool surface as an axis
+
+Each variant takes `allow` (keep only these) and `deny` (remove these), so "does this model still succeed without a shell?" is a row rather than a guess.
+
+Question tools (`ask_user_question` by default, via the `denyTools` config) are denied in **every** trial: a one-shot bench child has no human behind it, so a question can only stall the trial and inflate its wall time — and an arm that stopped to ask never attempted the task, yet its row would sit in the same columns as an arm that finished one.
+
+Aggregates are **medians and counts, never means**. Trajectory outcomes are closer to Bernoulli than Gaussian, and a mean over a bimodal sample reports a value no run produced. Below `repeat: 3` the report warns that the median columns are a single sample rather than a trend.
 
 ## Config
 
@@ -75,13 +89,17 @@ Aggregates are **medians and a completion count, never means**. Trajectory outco
 | --- | --- | --- |
 | `providerName` | `spawn` | Subagent provider. `fork` would inherit the caller's conversation and destroy comparability. |
 | `maxTrials` | `24` | Hard cap on `variants × repeat` per call. |
+| `trialTimeoutMs` | `300000` | Per-trial deadline. Without one a single wedged route holds the whole matrix open — a broken provider once spent five of a six-minute run on retry backoff alone. |
+| `checkTimeoutMs` | `60000` | Per-check deadline. |
+| `denyTools` | `["ask_user_question"]` | Denied in every trial regardless of variant. |
 
-## Deliberate limits (P0)
+## Deliberate limits
 
 - **Sequential trials.** Concurrency would pollute `llmMs` with queueing delay and make the wall-time columns incomparable.
 - **No preset axis.** `SubagentStartRequest` carries no preset override — children join their parent's preset — so that axis needs `ctx.agents.create()` instead of the subagent seam.
-- **No context-ablation axis** (suppressing `agent/pre-step` injections per arm) and **no pass/fail check command** yet. Both are next; the ablation hook is proven to work by `$DSH_HOME/.agent-presets/anchored-standard/tool-bootstrap.mjs`.
+- **No context-ablation axis** (suppressing `agent/pre-step` injections per arm) yet. The hook is proven to work by `$DSH_HOME/.agent-presets/anchored-standard/tool-bootstrap.mjs`.
 - **First-trial failures are fatal.** A bad provider name, model route, or depth budget fails the whole call rather than burning the matrix against the same fault. Later failures are recorded as notes and the run continues.
+- **A timed-out trial still reports its cost.** The tokens were spent; only `completed` and `outcome` mark it as unfinished.
 
 ## Status
 
@@ -96,9 +114,15 @@ What that run established:
 
 That run also produced the tool's first genuine finding, which is the whole point: one arm scored `0/2` completed with zero tool calls, its children ending in `turn/end → error, "Stream ended without finish_reason" (TRANSPORT)`. A broken provider route is invisible in normal chat — it merely feels slow — but next to a working arm it is unmissable.
 
+P1 added what the second live run showed was missing:
+
+- **Question tools denied by default.** Both arms of that run called `ask_user_question` — with no human behind a one-shot child, that is pure wall-time contamination, and it made the 5.8× latency gap unattributable.
+- **`check` command.** That run could only conclude "flash is cheaper", never "flash is better", because nothing verified either arm's answer.
+- **Per-trial timeout**, after the earlier six-minute run spent five minutes on one broken route's retry backoff.
+- **Reporting fixes.** The tool-mix column was a run *total* sitting beside a *per-run* tool-call median — two units in one table. It is now per-run. Below `repeat: 3` the report also states that its "median" is a single sample.
+
 ## Roadmap
 
-- **P1** — per-trial timeout, a deterministic `check` command for pass/fail, and a separate failure-reason column (a transport failure and an unfinished task currently both just lower the completion count).
 - **P2** — the context-ablation axis: suppress `agent/pre-step` injections per arm to price what each injected context section is actually worth.
 - **P3** — trajectory diff, a preset axis via `ctx.agents.create()`, and concurrency.
 

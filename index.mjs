@@ -1,6 +1,6 @@
 /**
- * dsh-bench (P0) — run ONE task across several model/config variants and report
- * the trajectory metrics side by side.
+ * dsh-bench — run ONE task across several model/config variants and report the
+ * trajectory metrics side by side.
  *
  * The harness already produces every number this needs; the plugin only drives
  * the matrix and folds the results:
@@ -13,16 +13,21 @@
  *  - `ctx.tokenMeter.measure(session)` prices the child's surface.
  *  - `session.events` carries `tool/call` with the tool `name`, so the tool mix
  *    is a plain fold rather than new instrumentation.
+ *  - `ctx.subprocess.spawn(…)` runs the optional pass/fail check.
  *
- * Deliberate P0 limits, each with a reason rather than an oversight:
+ * Cost and quality are separate columns on purpose. Tokens and wall time answer
+ * "what did this arm cost"; only the check command answers "did it work". An
+ * arm that is 3x cheaper while failing its check is not the cheaper arm.
+ *
+ * Deliberate limits, each with a reason rather than an oversight:
  *  - Trials run SEQUENTIALLY. Concurrency would pollute `llmMs`/`ttftMs` with
  *    queueing delay and make the wall-time columns incomparable.
- *  - Aggregates are MEDIANS and a completion count, never means. Trajectory
- *    outcomes are closer to Bernoulli than to Gaussian, and a mean over a
- *    bimodal sample reports a value no run produced.
+ *  - Aggregates are MEDIANS and counts, never means. Trajectory outcomes are
+ *    closer to Bernoulli than to Gaussian, and a mean over a bimodal sample
+ *    reports a value no run produced.
  *  - No preset axis: `SubagentStartRequest` has no preset override (children
  *    join their parent's preset), so that axis needs `ctx.agents.create()`.
- *  - No context-ablation axis and no pass/fail check command yet.
+ *  - No context-ablation axis yet.
  *
  * Dependency-free on purpose: it is mounted by absolute path from outside the
  * profile, where bare specifiers like `@deepseek-ai/dsh-tools` do not resolve.
@@ -33,9 +38,9 @@
 export const name = 'dsh-bench'
 
 /**
- * Hard requirements. The two metric seams are NOT listed here: they are picked
- * up through `ctx.inject(…)` below so a composition without them still yields
- * the tool-mix and completion columns.
+ * Hard requirements. The metric and subprocess seams are NOT listed here: they
+ * are picked up through `ctx.inject(…)` below so a composition without them
+ * still yields the columns it can.
  *
  * Cordis gates service ACCESS, not just activation: reading `ctx.tokenMeter`
  * without declaring it throws `cannot get property "tokenMeter" without
@@ -46,6 +51,21 @@ export const inject = ['tools', 'subagents']
 
 const DEFAULT_PROVIDER = 'spawn'
 const DEFAULT_MAX_TRIALS = 24
+const DEFAULT_TRIAL_TIMEOUT_MS = 300_000
+const DEFAULT_CHECK_TIMEOUT_MS = 60_000
+
+/**
+ * Tools denied to every trial by default.
+ *
+ * A bench child is one-shot and has NO human behind it, so a question tool can
+ * only stall the trial and inflate its wall time. Worse for the comparison: an
+ * arm that stops to ask did not attempt the task, yet its row would sit in the
+ * same columns as an arm that finished one.
+ */
+const DEFAULT_DENY_TOOLS = ['ask_user_question']
+
+/** Output bytes handed to the check command; enough to grep, small enough for an env var. */
+const CHECK_OUTPUT_LIMIT = 8192
 
 /** Median of a numeric sample; 0 for an empty one. Even-length takes the lower middle. */
 function median(values) {
@@ -54,23 +74,53 @@ function median(values) {
   return sorted[Math.floor((sorted.length - 1) / 2)]
 }
 
-/** `read×3, bash×2` — the trial's tool mix, busiest first, at most four entries. */
-function formatToolMix(counts) {
+/** `5` / `1.5` — trims a trailing `.0` so whole numbers do not read as estimates. */
+function trim(n) {
+  return Number.isInteger(n) ? String(n) : n.toFixed(1)
+}
+
+/**
+ * `read×5, bash×1.5` — the arm's tool mix PER RUN, busiest first, at most four
+ * entries. Per-run rather than summed so it shares the units of the tool-call
+ * column beside it; a summed mix next to a per-run count reads as a
+ * contradiction.
+ */
+function formatToolMix(counts, runs) {
   const entries = [...counts.entries()].sort((a, b) => b[1] - a[1])
-  if (entries.length === 0) return '—'
-  const shown = entries.slice(0, 4).map(([toolName, n]) => `${toolName}×${n}`)
+  if (entries.length === 0 || runs === 0) return '—'
+  const shown = entries.slice(0, 4).map(([toolName, n]) => `${toolName}×${trim(n / runs)}`)
   return entries.length > 4 ? `${shown.join(', ')}, …` : shown.join(', ')
+}
+
+/** `error×2` — non-`completed` stop reasons, so a failure is legible as a kind, not just a low count. */
+function formatOutcomes(rows) {
+  const bad = new Map()
+  for (const row of rows) {
+    if (row.stopReason === 'completed') continue
+    const key = row.timedOut ? 'timeout' : String(row.stopReason)
+    bad.set(key, (bad.get(key) ?? 0) + 1)
+  }
+  if (bad.size === 0) return 'ok'
+  return [...bad.entries()].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k}×${n}`).join(', ')
 }
 
 export function apply(ctx, config) {
   const providerName = typeof config?.providerName === 'string' ? config.providerName : DEFAULT_PROVIDER
   const maxTrials = Number.isSafeInteger(config?.maxTrials) && config.maxTrials > 0 ? config.maxTrials : DEFAULT_MAX_TRIALS
+  const trialTimeoutMs = Number.isSafeInteger(config?.trialTimeoutMs) && config.trialTimeoutMs > 0
+    ? config.trialTimeoutMs
+    : DEFAULT_TRIAL_TIMEOUT_MS
+  const checkTimeoutMs = Number.isSafeInteger(config?.checkTimeoutMs) && config.checkTimeoutMs > 0
+    ? config.checkTimeoutMs
+    : DEFAULT_CHECK_TIMEOUT_MS
+  const denyTools = Array.isArray(config?.denyTools) ? config.denyTools : DEFAULT_DENY_TOOLS
 
-  // Optional metric seams. Each callback runs only while its service is
-  // composed and unloads when it goes away, so the captured context is either
-  // live or absent — never stale.
+  // Optional seams. Each callback runs only while its service is composed and
+  // unloads when it goes away, so a captured context is either live or absent —
+  // never stale.
   let projectionsCtx
   let meterCtx
+  let subprocessCtx
   ctx.inject(['sessionProjections'], (injected) => {
     projectionsCtx = injected
     injected.on('dispose', () => { if (projectionsCtx === injected) projectionsCtx = undefined })
@@ -79,21 +129,56 @@ export function apply(ctx, config) {
     meterCtx = injected
     injected.on('dispose', () => { if (meterCtx === injected) meterCtx = undefined })
   })
+  ctx.inject(['subprocess'], (injected) => {
+    subprocessCtx = injected
+    injected.on('dispose', () => { if (subprocessCtx === injected) subprocessCtx = undefined })
+  })
+
+  /**
+   * Build the per-trial tool restriction.
+   *
+   * `tools.restrict()` fails loud on unknown names, so a deny entry naming a
+   * tool this composition never registered would fail every trial rather than
+   * the one arm that asked for it. Names are therefore intersected with the
+   * live registry first, and an empty result drops the filter entirely (an
+   * empty filter is itself rejected).
+   */
+  const resolveToolFilter = (variant, notes) => {
+    const deny = [...new Set([...denyTools, ...(variant.deny ?? [])])].filter((toolName) => {
+      if (ctx.tools.get(toolName) !== undefined) return true
+      notes.add(`tool ${JSON.stringify(toolName)} is not registered; nothing to deny`)
+      return false
+    })
+    const allow = variant.allow
+    if (allow === undefined && deny.length === 0) return undefined
+
+    const provider = ctx.subagents.getProvider(providerName)
+    if (provider !== undefined && provider.capabilities?.toolFilter !== true) {
+      notes.add(`provider ${JSON.stringify(providerName)} cannot scope child tools; ran with the full catalog`)
+      return undefined
+    }
+    return {
+      ...(allow === undefined ? {} : { allow }),
+      ...(deny.length === 0 ? {} : { deny }),
+    }
+  }
 
   /**
    * Fold one settled child's durable log into the trial row. Every optional
    * seam degrades to a note instead of failing the run: a missing metric is
    * worth reporting, but it must not discard trials the user already paid for.
    */
-  const collect = (run, result, notes) => {
+  const collect = (run, result, timedOut, notes) => {
     const session = run.localAgent?.session
     const row = {
-      stopReason: result.stopReason,
+      stopReason: result?.stopReason ?? 'error',
+      timedOut,
       steps: 0,
       toolCalls: 0,
       tokens: 0,
       llmMs: 0,
       toolMix: new Map(),
+      output: '',
     }
     if (session === undefined) {
       notes.add('remote run: no local session, per-trial metrics unavailable')
@@ -105,6 +190,10 @@ export function apply(ctx, config) {
       row.toolCalls += 1
       const toolName = event.data?.name ?? '(unnamed)'
       row.toolMix.set(toolName, (row.toolMix.get(toolName) ?? 0) + 1)
+    }
+
+    for (const block of result?.output ?? []) {
+      if (block?.type === 'text' && typeof block.text === 'string') row.output += block.text
     }
 
     if (projectionsCtx === undefined) notes.add('session-projection seam not composed: step counts and wall times are 0')
@@ -133,32 +222,125 @@ export function apply(ctx, config) {
     return row
   }
 
-  /** Start one child, await its terminal result, fold it, and always release it. */
-  const runTrial = async (variant, task, parent, signal) => {
+  /**
+   * Run the caller's verification command for one settled trial.
+   *
+   * `argv` is never shell-interpreted by the subprocess seam, and this tool
+   * does not add a shell: a caller wanting shell semantics passes its own
+   * (`['pwsh', '-c', '…']`). Hidden per-platform quoting is a worse default
+   * than an explicit argv.
+   */
+  const runCheck = async (argv, row, variant, attempt, cwd, notes) => {
+    if (subprocessCtx === undefined) {
+      notes.add('subprocess seam not composed: check command skipped')
+      return { ran: false, pass: false, exitCode: null, detail: 'skipped' }
+    }
+    if (cwd === undefined) {
+      notes.add('session has no cwd: check command skipped')
+      return { ran: false, pass: false, exitCode: null, detail: 'skipped' }
+    }
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), checkTimeoutMs)
+    try {
+      const handle = await subprocessCtx.subprocess.spawn({
+        argv,
+        cwd,
+        stdio: {
+          stdin: 'ignore',
+          stdout: { maxBytes: 65_536 },
+          stderr: { maxBytes: 65_536 },
+        },
+        graceMs: 5_000,
+        signal: controller.signal,
+        env: {
+          DSH_BENCH_LABEL: variant.label,
+          DSH_BENCH_RUN: String(attempt + 1),
+          DSH_BENCH_STOP_REASON: String(row.stopReason),
+          DSH_BENCH_OUTPUT: row.output.slice(0, CHECK_OUTPUT_LIMIT),
+        },
+      })
+      const outcome = await handle.done
+      const pass = outcome.exitCode === 0
+      let detail = pass ? 'pass' : `exit ${outcome.exitCode ?? outcome.signal}`
+      if (!pass) {
+        try {
+          const tail = handle.collected.stderr?.readFrom(0).text ?? ''
+          if (tail.trim().length > 0) detail += `: ${tail.trim().split('\n').slice(-1)[0].slice(0, 120)}`
+        } catch {
+          // Diagnostics only; a failed stderr read must not change the verdict.
+        }
+      }
+      return { ran: true, pass, exitCode: outcome.exitCode, detail }
+    } catch (error) {
+      notes.add(`check command failed to run: ${String(error?.message ?? error)}`)
+      return { ran: false, pass: false, exitCode: null, detail: 'spawn failed' }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * Start one child, await its terminal result under a deadline, and always
+   * release it. The trial owns its own AbortController so a timeout cancels
+   * exactly this trial while the caller's signal still cancels the whole run —
+   * without a deadline a single wedged route can hold the matrix open (a broken
+   * provider spent five of one six-minute run on retry backoff alone).
+   */
+  const runTrial = async (variant, task, parent, callerSignal, toolFilter) => {
     const agentOptions = {}
     if (variant.provider !== undefined) agentOptions.provider = variant.provider
     if (variant.model !== undefined) agentOptions.model = variant.model
     if (variant.maxTokens !== undefined) agentOptions.maxTokens = variant.maxTokens
 
-    const run = await ctx.subagents.start(providerName, {
-      label: `bench:${variant.label}`,
-      prompt: [{ type: 'text', text: task }],
-      parent,
-      signal,
-      ...(Object.keys(agentOptions).length > 0 ? { agentOptions } : {}),
-    })
+    const controller = new AbortController()
+    const relay = () => controller.abort(callerSignal.reason)
+    if (callerSignal.aborted) controller.abort(callerSignal.reason)
+    else callerSignal.addEventListener('abort', relay, { once: true })
+
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort(new Error(`bench trial exceeded ${trialTimeoutMs}ms`))
+    }, trialTimeoutMs)
+
+    let run
     try {
-      return { run, result: await run.result }
+      run = await ctx.subagents.start(providerName, {
+        label: `bench:${variant.label}`,
+        prompt: [{ type: 'text', text: task }],
+        parent,
+        signal: controller.signal,
+        ...(Object.keys(agentOptions).length > 0 ? { agentOptions } : {}),
+        ...(toolFilter === undefined ? {} : { toolFilter }),
+      })
+    } catch (error) {
+      clearTimeout(timer)
+      callerSignal.removeEventListener('abort', relay)
+      if (timedOut) return { run: undefined, result: undefined, timedOut: true }
+      throw error
+    }
+
+    try {
+      // The seam resolves a cancelled or failed run rather than rejecting, but
+      // an infrastructure fault still rejects; a timeout must survive both.
+      const result = await run.result.catch((error) => {
+        if (timedOut) return undefined
+        throw error
+      })
+      return { run, result, timedOut }
     } finally {
+      clearTimeout(timer)
+      callerSignal.removeEventListener('abort', relay)
       await run.dispose()
     }
   }
 
   const renderReport = (value) => {
     const lines = []
-    // A dry run has no measurements, so it renders as a plan rather than a
-    // table of zeros that reads like every arm scored nothing.
     if (value.dryRun) {
+      // A dry run has no measurements, so it renders as a plan rather than a
+      // table of zeros that reads like every arm scored nothing.
       lines.push(`**Dry run** — ${value.plannedTrials} trials planned, nothing was sent. Pass \`confirm: true\` to execute.`)
       lines.push('')
       for (const v of value.variants) lines.push(`- \`${v.label}\` — ${v.provider}/${v.model} × ${v.runs}`)
@@ -167,18 +349,25 @@ export function apply(ctx, config) {
       return lines.join('\n')
     }
 
+    const checked = value.variants.some((v) => v.checked > 0)
     lines.push(`Ran **${value.ranTrials}/${value.plannedTrials}** trials.`)
     lines.push('')
-    lines.push('| variant | provider/model | runs | completed | steps | tool calls | tokens | llm ms | tool mix |')
-    lines.push('| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |')
+    lines.push(`| variant | provider/model | runs |${checked ? ' pass |' : ''} completed | outcome | steps | tool calls | tokens | llm ms | tool mix /run |`)
+    lines.push(`| --- | --- | ---: |${checked ? ' ---: |' : ''} ---: | --- | ---: | ---: | ---: | ---: | --- |`)
     for (const v of value.variants) {
       lines.push(
-        `| ${v.label} | ${v.provider}/${v.model} | ${v.runs} | ${v.completed}/${v.runs} `
-        + `| ${v.medSteps} | ${v.medToolCalls} | ${v.medTokens} | ${v.medLlmMs} | ${v.topTools} |`,
+        `| ${v.label} | ${v.provider}/${v.model} | ${v.runs} |`
+        + `${checked ? ` ${v.checked > 0 ? `${v.passed}/${v.checked}` : '—'} |` : ''}`
+        + ` ${v.completed}/${v.runs} | ${v.outcomes} | ${v.medSteps} | ${v.medToolCalls} `
+        + `| ${v.medTokens} | ${v.medLlmMs} | ${v.topTools} |`,
       )
     }
     lines.push('')
-    lines.push('_Medians across runs; `completed` counts trials whose stop reason was `completed`._')
+    lines.push(
+      checked
+        ? '_`pass` is the check command\'s verdict — the only quality signal here. `completed` means the child finished its turn, not that it did the task right. Other columns are medians across runs._'
+        : '_Medians across runs. `completed` means the child finished its turn, NOT that it did the task correctly — pass a `check` command to measure that._',
+    )
     if (value.notes.length > 0) {
       lines.push('')
       for (const note of value.notes) lines.push(`- ⚠ ${note}`)
@@ -189,9 +378,10 @@ export function apply(ctx, config) {
   ctx.tools.register({
     name: 'bench_run',
     description:
-      'Run one task across several model/config variants and compare their trajectories '
-      + '(steps, tool calls, tokens, model wall time). Trials run sequentially as fresh one-shot '
-      + 'subagents that see ONLY the given task text. Spends real tokens: it plans and returns '
+      'Run one task across several model/config variants and compare their cost and outcome '
+      + '(pass/fail, steps, tool calls, tokens, model wall time). Trials run sequentially as fresh '
+      + 'one-shot subagents that see ONLY the given task text. Supply `check` to measure whether an '
+      + 'arm actually worked rather than only what it cost. Spends real tokens: it plans and returns '
       + 'without sending unless `confirm` is true.',
     parameters: {
       type: 'object',
@@ -215,12 +405,31 @@ export function apply(ctx, config) {
               provider: { type: 'string', description: 'Registered provider route; inherits when omitted.' },
               model: { type: 'string', description: 'Model id for that provider; inherits when omitted.' },
               maxTokens: { type: 'integer', description: 'Per-request output cap for this arm.' },
+              allow: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Keep ONLY these tools for this arm — the tool-surface axis.',
+              },
+              deny: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Remove these tools for this arm, on top of the always-denied question tools.',
+              },
             },
           },
         },
         repeat: {
           type: 'integer',
-          description: 'Runs per variant (default 1). Use 3+ when comparing outcomes rather than shape.',
+          description: 'Runs per variant (default 1). Use 3+ before reading the medians as a trend.',
+        },
+        check: {
+          type: 'array',
+          minItems: 1,
+          items: { type: 'string' },
+          description:
+            'Verification command as argv (NOT shell-interpreted; pass your own shell if you need one). '
+            + 'Runs in the workspace after each trial; exit 0 is a pass. The trial\'s final text is in '
+            + '$DSH_BENCH_OUTPUT, with $DSH_BENCH_LABEL and $DSH_BENCH_RUN identifying the trial.',
         },
         confirm: {
           type: 'boolean',
@@ -245,13 +454,19 @@ export function apply(ctx, config) {
             items: {
               type: 'object',
               additionalProperties: false,
-              required: ['label', 'provider', 'model', 'runs', 'completed', 'medSteps', 'medToolCalls', 'medTokens', 'medLlmMs', 'topTools'],
+              required: [
+                'label', 'provider', 'model', 'runs', 'completed', 'checked', 'passed',
+                'outcomes', 'medSteps', 'medToolCalls', 'medTokens', 'medLlmMs', 'topTools',
+              ],
               properties: {
                 label: { type: 'string' },
                 provider: { type: 'string' },
                 model: { type: 'string' },
                 runs: { type: 'integer' },
                 completed: { type: 'integer' },
+                checked: { type: 'integer' },
+                passed: { type: 'integer' },
+                outcomes: { type: 'string' },
                 medSteps: { type: 'integer' },
                 medToolCalls: { type: 'integer' },
                 medTokens: { type: 'integer' },
@@ -302,6 +517,9 @@ export function apply(ctx, config) {
             model: variant.model ?? inherited.model ?? '(inherit)',
             runs: repeat,
             completed: 0,
+            checked: 0,
+            passed: 0,
+            outcomes: '—',
             medSteps: 0,
             medToolCalls: 0,
             medTokens: 0,
@@ -314,10 +532,22 @@ export function apply(ctx, config) {
         return value
       }
 
+      // With fewer than three runs a "median" is just one of the samples, so
+      // say so rather than letting the column imply a central tendency.
+      if (repeat < 3) {
+        notes.add(`repeat=${repeat}: the median columns are a single sample per arm, not a trend — use repeat 3+ to see variance`)
+      }
+      if (args.check === undefined) {
+        notes.add('no `check` command: this run measured cost only, not whether any arm did the task correctly')
+      }
+
+      const cwd = parent.session?.header?.cwd
       const variants = []
       let ranTrials = 0
       for (const variant of args.variants) {
+        const toolFilter = resolveToolFilter(variant, notes)
         const rows = []
+        const checks = []
         for (let attempt = 0; attempt < repeat; attempt += 1) {
           if (exec.signal.aborted) {
             notes.add('cancelled: remaining trials were not run')
@@ -325,7 +555,7 @@ export function apply(ctx, config) {
           }
           let settled
           try {
-            settled = await runTrial(variant, task, parent, exec.signal)
+            settled = await runTrial(variant, task, parent, exec.signal, toolFilter)
           } catch (error) {
             // The first failure is a composition problem (bad provider name, bad
             // model route, depth budget), not a flaky trial: fail loud rather
@@ -335,12 +565,25 @@ export function apply(ctx, config) {
             break
           }
           ranTrials += 1
-          rows.push(collect(settled.run, settled.result, notes))
+          if (settled.run === undefined) {
+            rows.push({ stopReason: 'error', timedOut: true, steps: 0, toolCalls: 0, tokens: 0, llmMs: 0, toolMix: new Map(), output: '' })
+            continue
+          }
+          const row = collect(settled.run, settled.result, settled.timedOut, notes)
+          rows.push(row)
+          if (args.check !== undefined) {
+            checks.push(await runCheck(args.check, row, variant, attempt, cwd, notes))
+          }
         }
 
         const mix = new Map()
         for (const row of rows) {
           for (const [toolName, n] of row.toolMix) mix.set(toolName, (mix.get(toolName) ?? 0) + n)
+        }
+        const ranChecks = checks.filter((check) => check.ran)
+        const failing = ranChecks.filter((check) => !check.pass)
+        if (failing.length > 0) {
+          notes.add(`variant ${variant.label}: ${failing.length} check failure(s) — ${failing[0].detail}`)
         }
         variants.push({
           label: variant.label,
@@ -348,11 +591,14 @@ export function apply(ctx, config) {
           model: variant.model ?? inherited.model ?? '(inherit)',
           runs: rows.length,
           completed: rows.filter((row) => row.stopReason === 'completed').length,
+          checked: ranChecks.length,
+          passed: ranChecks.filter((check) => check.pass).length,
+          outcomes: formatOutcomes(rows),
           medSteps: median(rows.map((row) => row.steps)),
           medToolCalls: median(rows.map((row) => row.toolCalls)),
           medTokens: median(rows.map((row) => row.tokens)),
           medLlmMs: Math.round(median(rows.map((row) => row.llmMs))),
-          topTools: formatToolMix(mix),
+          topTools: formatToolMix(mix, rows.length),
         })
       }
 
@@ -373,7 +619,7 @@ export function apply(ctx, config) {
       card: 'generic',
       title: args.confirm === true
         ? `Bench ${args.variants?.length ?? 0} variants × ${args.repeat ?? 1}`
-        : `Bench plan (dry run)`,
+        : 'Bench plan (dry run)',
       kind: 'other',
       rawInput: args,
     }),
