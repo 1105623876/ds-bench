@@ -1,0 +1,5 @@
+node_modules/
+
+# Machine-specific: its `name:` is an absolute path to this clone.
+# Start from bench.patch.yml.example instead.
+bench.patch.yml

@@ -1,0 +1,30 @@
+# Template for the dsh-bench mount overlay.
+#
+#   cp bench.patch.yml.example bench.patch.yml
+#   # edit the `name:` line below to this repo's absolute path on your machine
+#   dsh --profile web --patch /path/to/ds-bench/bench.patch.yml
+#
+# The real bench.patch.yml is gitignored because its `name:` is necessarily a
+# machine-specific absolute path.
+#
+# Kept out of the profile's own cordis.patch.yml on purpose: an overlay leaves
+# $DSH_HOME untouched and makes the plugin removable by dropping the flag.
+#
+# PATH GOTCHA: a relative `name:` in a --patch overlay resolves against the
+# PROFILE directory ($DSH_HOME/profiles/<name>), not against this file — unlike
+# an agent preset, where it resolves against the preset directory. A plugin
+# outside the profile must therefore give an absolute specifier, and on Windows
+# Node's ESM loader accepts an absolute path only as a file:// URL:
+#
+#   Windows   name: file:///D:/path/to/ds-bench/index.mjs
+#   macOS     name: /Users/you/path/to/ds-bench/index.mjs
+#   Linux     name: /home/you/path/to/ds-bench/index.mjs
+- insert:
+    - id: bench
+      name: file:///ABSOLUTE/PATH/TO/ds-bench/index.mjs
+      config:
+        # `spawn` starts each trial from the given prompt only — no parent
+        # history — which is what makes arms comparable. `fork` would inherit
+        # the caller's conversation and destroy that property.
+        providerName: spawn
+        maxTrials: 24

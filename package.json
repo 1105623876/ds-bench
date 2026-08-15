@@ -1,0 +1,24 @@
+{
+  "name": "dsh-bench",
+  "version": "0.1.0",
+  "description": "Run one task across several model/config variants in DeepSeek Harness and compare the trajectories side by side",
+  "type": "module",
+  "main": "index.mjs",
+  "files": [
+    "index.mjs",
+    "bench.patch.yml.example"
+  ],
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "plugin",
+    "benchmark",
+    "evaluation"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/1105623876/ds-bench.git"
+  },
+  "license": "MIT"
+}
