@@ -84,7 +84,7 @@ There is no UI: `bench_run` is a model-facing tool, so you invoke it by asking t
 `llm ms` alone cannot tell waiting from generating, and the two have opposite fixes. It is therefore split using the harness's own figures:
 
 - **`ttft ms`** — mean first-token latency per step. A gap here at comparable token volume is provider queueing: a different gateway or a different hour may erase it.
-- **`tok/s`** — decode throughput. A gap here is the model itself, and no amount of retrying will change it.
+- **`tok/s`** — decode throughput. A gap here is *mostly* the model — but shared batching degrades throughput under load too, so read it as an upper bound rather than a constant (two runs an hour apart moved one arm's throughput -17% and another's +19%).
 - **`tool ms`** — wall time inside tools, outside the model entirely.
 
 A measured `0` renders as `—`: no real trial costs zero tokens or waits zero milliseconds, so a literal zero means "not measured", never "instant".
@@ -115,7 +115,7 @@ It lists past runs newest-first and, for any task run more than once, reports ho
 - `mimo` on "find the bigger package.json" — ttft -58%, tok/s = (08-16 23:40 → 08-17 09:15)
 ```
 
-That line is the whole reason the ledger exists. First-token latency is the most time-variable number in the report, and one measurement cannot separate a slow endpoint from a busy minute — two can. Throughput holding while latency moves is provider load; both moving together is a route or model change.
+That line is the whole reason the ledger exists. One measurement cannot separate a slow endpoint from a busy minute — two can. Throughput holding while latency moves is provider queueing; both moving together is load reaching the decode path, or a route change. And when two arms drift in OPPOSITE directions in the same window, the cause is not your network — it is one endpoint's own load.
 
 A dry run records nothing. Without the storage seam the run still completes and says it was not recorded.
 

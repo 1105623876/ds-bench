@@ -570,7 +570,7 @@ export function apply(ctx, config) {
       )
     }
     lines.push('')
-    lines.push('_`llm ms` splits into `ttft ms` (waiting on the provider) and `tok/s` (generation throughput): at comparable token volume, a gap in the first is queueing, a gap in the second is the model. `tool ms` is wall time spent inside tools, outside the model entirely._')
+    lines.push('_`llm ms` splits into `ttft ms` (waiting on the provider) and `tok/s` (generation throughput): at comparable token volume, a gap in the first is mostly queueing, a gap in the second is mostly the model. `tool ms` is wall time spent inside tools, outside the model entirely._')
 
     const attribution = attributeSlowness(value.variants)
     if (attribution.length > 0) {
@@ -579,7 +579,7 @@ export function apply(ctx, config) {
       lines.push('')
       for (const line of attribution) lines.push(`- ${line}`)
       lines.push('')
-      lines.push('_Waiting is provider-side and may differ by hour or gateway; generating is the model and will not. Re-run at another time to tell a durable gap from a busy one._')
+      lines.push('_Waiting is provider-side and moves with load. Throughput is mostly the model, but shared batching degrades it under load too — measured across two runs an hour apart, one arm\'s throughput fell 17% while another\'s rose 19%. Treat the generating share as an UPPER BOUND on the model\'s own disadvantage, and re-run at a different hour before trusting either half._')
     }
     if (value.notes.length > 0) {
       lines.push('')
