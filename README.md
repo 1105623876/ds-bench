@@ -2,7 +2,7 @@
 
 **English** · [中文](./README.zh.md)
 
-**Run one task across several models, tool surfaces, or context configurations, and get back one table: which arm actually passed, what each cost, and where a slower arm's time went.** It also tells you when the comparison proved nothing — a task every arm solves identically measures typing speed, not capability.
+**Run one task across several models, tool surfaces, or context configurations, and get back a controlled-experiment table: which arm actually passed, what each cost, and where a slower arm's time went.** When the experiment's design or its result is unsound, the report says so to your agent directly — a task every arm solves along the same trajectory measures typing speed, not capability.
 
 Built for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
 
@@ -216,6 +216,13 @@ P1 added what the second live run showed was missing:
 - **Reporting fixes.** The tool-mix column was a run *total* sitting beside a *per-run* tool-call median — two units in one table. It is now per-run. Below `repeat: 3` the report also states that its "median" is a single sample.
 
 A later run then compared two models on a task with real location work. Both passed 3/3 with **identical** steps and tool calls and token counts within 6%, differing only in wall time — which raised the question `llmMs` could not answer, and produced the ttft/throughput split and the discriminating-power warning above. It also retired an earlier hypothesis: one arm's heavy shell exploration in the very first run never reproduced, and was a single unreplicated sample rather than a strategy.
+
+P2 added the ablation axis, and its first live run immediately exposed two failures that were silent by construction:
+
+- **Tool scoping had never worked.** `SubagentStartRequest.toolFilter` becomes a `tools.restrict()`, which masks global tools only, while a stock profile registers every interesting tool through the *agent preset*. The run reported `ask_user_question is not registered` while children had been calling it all along — and the earlier reading that P1's deny "worked" was wrong: the tool had stopped appearing for an unrelated reason. Scoping now filters the assembled catalog, with a guard denying execution behind it.
+- **Attribution broke on opposite signs.** It divided by the sum of two components that can disagree, printing `292% waiting (+-852ms)` for an arm that waited longer while generating faster. Opposite signs now report signed durations and no split.
+
+That run also showed why the "matched nothing" diagnostics matter more than either axis: `skill-catalog` is not a source kind this composition injects, so an arm labelled `no-skills` had quietly run with full context — and without the warning its row would have read as evidence that skills do not matter. `bench_run` and `bench_history` were denied to trials in the same pass, after the offered-tool list revealed a trial could start its own matrix.
 
 ### What is verified, and how
 
