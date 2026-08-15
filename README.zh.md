@@ -26,13 +26,13 @@
 ```bash
 cp bench.patch.yml.example bench.patch.yml
 # 然后把 `name:` 那行改成你自己的绝对路径
-dsh --profile web --patch /path/to/ds-bench/bench.patch.yml
+dsh --profile web --patch /path/to/dsh-bench/bench.patch.yml
 ```
 
 先验证装配，这一步不启动任何东西、零成本：
 
 ```bash
-dsh --profile web --patch /path/to/ds-bench/bench.patch.yml --dump-config
+dsh --profile web --patch /path/to/dsh-bench/bench.patch.yml --dump-config
 ```
 
 > **路径坑。** `--patch` 覆盖层里的相对 `name:` 是按 **profile 目录**（`$DSH_HOME/profiles/<name>`）解析的，不是按 patch 文件所在目录——这和 agent preset 的行为相反（preset 里是按 preset 目录解析）。所以 profile 之外的插件必须写绝对路径，而 Windows 上 Node 的 ESM loader 只接受 `file://` URL 形式的绝对路径。

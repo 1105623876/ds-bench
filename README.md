@@ -26,13 +26,13 @@ Nothing in `$DSH_HOME` needs editing — the plugin ships its own overlay. Copy 
 ```bash
 cp bench.patch.yml.example bench.patch.yml
 # then edit the `name:` line to your own absolute path
-dsh --profile web --patch /path/to/ds-bench/bench.patch.yml
+dsh --profile web --patch /path/to/dsh-bench/bench.patch.yml
 ```
 
 Verify the composition first — this boots nothing and costs nothing:
 
 ```bash
-dsh --profile web --patch /path/to/ds-bench/bench.patch.yml --dump-config
+dsh --profile web --patch /path/to/dsh-bench/bench.patch.yml --dump-config
 ```
 
 > **Path gotcha.** A relative `name:` inside a `--patch` overlay resolves against the **profile directory** (`$DSH_HOME/profiles/<name>`), not against the patch file — unlike an agent preset, where it resolves against the preset directory. A plugin living outside the profile must therefore use an absolute specifier, and on Windows Node's ESM loader accepts an absolute path only as a `file://` URL.
