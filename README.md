@@ -10,7 +10,21 @@ The plugin registers three tools: `bench_run` to measure, `bench_history` to com
 
 ## Why
 
+> **The same model through a different provider — how much do latency and success rate actually differ?**
+> **That tool you gave your agent — does it do anything on this particular task?**
+> **Is the cheaper model genuinely better, or just faster at being wrong?**
+
+There is only one way to answer any of these: **run the same task across the configurations and put the results side by side.**
+
 The plugin ecosystem has plenty of tools that *observe* a single session — usage dashboards, context breakdowns, trajectory diagnostics — and none that *compare* two. Without a comparison there is no way to answer whether a cheaper model, a smaller tool surface, or a shorter output budget actually changes the outcome; there are only opinions about it.
+
+Three things it has actually found:
+
+- A `zhapigrok/grok-4.5` route was broken — 0/2 completed, every trial a TRANSPORT error. **Invisible in ordinary chat.**
+- Deny the shell and the same task still passes 3/3, at **six times the cost** (2 → 5 steps, 8425 → 16310 tokens). The answer stays reachable; the price does not.
+- Asked whether the skill catalogue was worth its tokens, the report answered that this composition **does not inject** `skill-catalog` at all. Without that warning the row would have read as evidence that skills do not matter.
+
+One per axis: provider, tool surface, ablation. The third is the point — **the failure this guards against is not measuring no difference, it is measuring something that merely looks like a conclusion.**
 
 Every number here already exists in the harness. The plugin drives the matrix and folds the results:
 
