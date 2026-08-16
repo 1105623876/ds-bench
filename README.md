@@ -6,7 +6,7 @@
 
 Built for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
 
-The plugin registers two tools: `bench_run` to measure, `bench_history` to compare against past runs. Each trial is a fresh one-shot `spawn` subagent that sees **only** the task text — no parent history — so the arms are comparable.
+The plugin registers three tools: `bench_run` to measure, `bench_history` to compare against past runs, and `bench_gc` to reclaim the session logs the trials leave behind. Each trial is a fresh one-shot `spawn` subagent that sees **only** the task text — no parent history — so the arms are comparable.
 
 ## Why
 
@@ -101,6 +101,17 @@ The report then attributes each slower arm's extra time against the fastest one,
 
 Roughly half of that gap may disappear on another gateway or at another hour, and the rest never will. The two components do not sum to the raw `llm ms` delta — framing and per-step overhead live outside both — so the split is a share of what was actually attributed.
 
+"Generating" is a verdict on the *model* only when both arms wrote about the same amount. When they did not, the report splits it again, pricing the volume delta at the fastest arm's own rate:
+
+```
+- **deny-shell** spent 25361ms more than `full`: 20% waiting (+5093ms), 80% generating (+20268ms)
+  - the generating share splits again: +23281ms from output volume (10.5x the decode tokens,
+    280 → 2932), -3013ms from throughput — mostly WHAT IT WROTE, not how fast it writes;
+    the lever is the trajectory or the tool surface, not the model
+```
+
+Without that second line, an arm that generates *faster* (129 vs 114 tok/s) and simply writes ten times as much reads as "80% generating" — which invites blaming the model for what the tool surface did.
+
 ### History
 
 Every confirmed run is recorded through the storage seam (`$DSH_HOME/storages/bench_runs.json` under the json backend), and `bench_history` reads it back:
@@ -120,6 +131,22 @@ It lists past runs newest-first and, for any task run more than once, reports ho
 That line is the whole reason the ledger exists. One measurement cannot separate a slow endpoint from a busy minute — two can. Throughput holding while latency moves is provider queueing; both moving together is load reaching the decode path, or a route change. And when two arms drift in OPPOSITE directions in the same window, the cause is not your network — it is one endpoint's own load.
 
 A dry run records nothing. Without the storage seam the run still completes and says it was not recorded.
+
+### Reclaiming what the trials left behind
+
+Every trial is a real session with a durable log, and **nothing in the harness expires them**. One matrix of 2 arms × repeat 3 leaves six directories under `$DSH_HOME/sessions/<workspace>/`, permanently. `bench_gc` reclaims them:
+
+```jsonc
+{}                                  // report only: how many exist, how much space
+{ "confirm": true }                 // MOVE them to $DSH_HOME/bench-trash/
+{ "purge": true, "confirm": true }  // empty the trash — irreversible
+```
+
+Targets come from the ledger, never from the filesystem. A bench child's session header is `{"origin": "subagent", "delegationDepth": 2, "agentPreset": "standard"}` — indistinguishable from any other subagent you started, with no label to match on. So each run now records its trial session ids, and `bench_gc` touches only directories this plugin can prove it created. Runs recorded before that are reported as unreclaimable rather than silently omitted from the count.
+
+Reclaiming **moves**; it does not delete. `purge` is the separate irreversible step. The trash is a sibling of the sessions root, not a child of it: the persistence backend reads every directory under its root as a workspace slug, and a trash folder inside would become one.
+
+Two things it deliberately leaves alone: the session projection cache (`$DSH_HOME/storages/session_projcache.json`) keeps entries for reclaimed ids — it belongs to another plugin and its schema is not this one's to edit — and the ledger rows themselves, since `bench_history` is the record of what was measured, not of what is still on disk.
 
 ### The ablation axis
 
@@ -167,14 +194,16 @@ Each variant takes `allow` (keep only these) and `deny` (remove these), so "does
 
 Scoping is applied by filtering the assembled catalog, with a guard denying execution as a backstop. It is deliberately **not** `SubagentStartRequest.toolFilter`: that becomes a `tools.restrict()`, which masks global tools only and fails on scope-local names — and in a stock profile every interesting tool (`bash`, `pwsh`, `read`, `glob`, `todo_write`, `web_search`, `ask_user_question`) is registered by the *agent preset*, not globally. A restrict-based filter therefore cannot touch them.
 
-Three tools are denied in **every** trial by default (`denyTools`):
+A few tools are denied in **every** trial by default (`denyTools`):
 
 - `ask_user_question` — a one-shot bench child has no human behind it, so a question can only stall the trial and inflate its wall time; an arm that stopped to ask never attempted the task, yet its row would sit in the same columns as an arm that finished one.
-- `bench_run` and `bench_history` — a trial is an ordinary agent and sees the whole catalog, including these. A child that starts its own matrix spends real money outside `maxTrials`, which caps one call and not a tree of them.
+- `bench_run`, `bench_history`, `bench_gc` — a trial is an ordinary agent and sees the whole catalog, including these. A child that starts its own matrix spends real money outside `maxTrials`, which caps one call and not a tree of them; and a trial that reclaims sessions would delete the log of the run measuring it.
 
 This is a guard rail, not a prohibition. Comparing how well two models *drive* a benchmark is a real experiment, so naming a tool in an arm's `allow` lifts it out of the default deny — a stated intent beats a safe default, an unstated one does not. Allowing and denying the same name in one arm is rejected outright rather than silently resolved.
 
 A name that was never offered to a trial is reported per name, with the full offered catalog beside it — the check that catches `deny: ["bash"]` on a machine whose shell tool is `pwsh`.
+
+The axis is worth an arm because removing one tool moves the whole trajectory, not just one call. On "count the lines in every `.py` file under this directory", `deny: ["pwsh"]` took the arm off a single shell command and onto `read×4.7, glob×2.3, subagent, workflow`: 2 → 5 steps, 8425 → 16310 tokens, ~6s → ~46s. Both arms still passed 3/3 — the answer was reachable without a shell, at six times the cost.
 
 Aggregates are **medians and counts, never means**. Trajectory outcomes are closer to Bernoulli than Gaussian, and a mean over a bimodal sample reports a value no run produced. Below `repeat: 3` the report warns that the median columns are a single sample rather than a trend.
 
@@ -186,7 +215,8 @@ Aggregates are **medians and counts, never means**. Trajectory outcomes are clos
 | `maxTrials` | `24` | Hard cap on `variants × repeat` per call. |
 | `trialTimeoutMs` | `300000` | Per-trial deadline. Without one a single wedged route holds the whole matrix open — a broken provider once spent five of a six-minute run on retry backoff alone. |
 | `checkTimeoutMs` | `60000` | Per-check deadline. |
-| `denyTools` | `["ask_user_question"]` | Denied in every trial regardless of variant. |
+| `denyTools` | `["ask_user_question", "bench_run", "bench_history", "bench_gc"]` | Denied in every trial regardless of variant. An arm's `allow` lifts a name out of this list. |
+| `sessionsRoot` | `$DSH_HOME/sessions` | Where `bench_gc` looks for trial sessions. Only needed if the persistence backend was given a non-default `root`; nothing reports it back at runtime. |
 
 ## Deliberate limits
 
@@ -224,6 +254,8 @@ P2 added the ablation axis, and its first live run immediately exposed two failu
 
 That run also showed why the "matched nothing" diagnostics matter more than either axis: `skill-catalog` is not a source kind this composition injects, so an arm labelled `no-skills` had quietly run with full context — and without the warning its row would have read as evidence that skills do not matter. `bench_run` and `bench_history` were denied to trials in the same pass, after the offered-tool list revealed a trial could start its own matrix.
 
+The first run to make tool scoping *change behaviour* then broke the attribution one more way. A `deny: ["pwsh"]` arm took six times the wall time and the report called it "80% generating" — but that arm generated at a **higher** tok/s and merely wrote ten times as much, so the label pointed at the model when the cause was the tool surface. The generating share now splits again into volume and throughput whenever the two arms' output lengths differ by more than 15%.
+
 ### What is verified, and how
 
 Every feature here was written against a live run, but not every path has fired in one. Failure paths are covered by the mock suite only, which is stated rather than glossed:
@@ -232,10 +264,11 @@ Every feature here was written against a live run, but not every path has fired 
 | --- | --- |
 | subagent trials, metric folding, report rendering | **live** |
 | `check` pass/fail, ledger write, `bench_history` drift | **live** |
-| ttft / throughput / tool-time split, attribution | **live**, including the opposite-sign case |
+| ttft / throughput / tool-time split, attribution | **live**, including the opposite-sign case and the volume-vs-throughput sub-split |
 | context ablation (`suppress`) | **live** — 3 messages stripped per run |
 | "matched nothing" diagnostics for both axes | **live** — caught a `skill-catalog` kind this composition never injects, and a `deny: ["bash"]` on a machine whose shell is `pwsh` |
-| tool scoping (`allow` / `deny`) | **executed live** (`pwsh` was in the pre-filter catalog and denied), but no run has yet shown it *changing behaviour*: the task used no shell either way. A task that requires one would settle it. |
+| tool scoping (`allow` / `deny`) | **live, and shown to change behaviour** — on a "count the lines in every `.py` file" task, `deny: ["pwsh"]` pushed the arm off `pwsh×1.3` onto `read×4.7, glob×2.3, subagent, workflow`: 2 → 5 steps, 8425 → 16310 tokens, ~6s → ~46s. Both arms still passed 3/3, so the finding is *reachable without a shell, at 6x the cost* |
+| `bench_gc` reclaim / purge / already-gone / pre-id ledger rows | **fixture** — a real sessions tree on disk, driven end to end, asserting an unrelated session survives; not yet run against `$DSH_HOME` |
 | per-trial timeout, check failure, missing seams, provider without the capability | **mock only** — no live run has hit them |
 
 ## Roadmap

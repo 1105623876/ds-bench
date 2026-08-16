@@ -32,8 +32,15 @@
  *
  * Dependency-free on purpose: it is mounted by absolute path from outside the
  * profile, where bare specifiers like `@deepseek-ai/dsh-tools` do not resolve.
- * Everything it needs is reachable through `ctx`.
+ * Everything it needs is reachable through `ctx` — except session reclamation,
+ * which needs directory moves that `ctx.fs` does not expose (it has `listDir`
+ * and `stat`, but no rename, mkdir, or remove), so `bench_gc` uses node
+ * builtins. Builtins resolve from any mount path; npm packages would not.
  */
+
+import { mkdir, rename, rm, readdir, stat } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { homedir } from 'node:os'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'dsh-bench'
@@ -63,17 +70,18 @@ const DEFAULT_CHECK_TIMEOUT_MS = 60_000
  * the comparison, an arm that stops to ask did not attempt the task, yet its row
  * would sit in the same columns as an arm that finished one.
  *
- * `bench_run` / `bench_history`: a trial is an ordinary agent and sees the whole
- * catalog — including these. A child that starts its own matrix spends real
- * money outside the caller's `maxTrials` budget, which caps one call and not a
- * tree of them.
+ * `bench_run` / `bench_history` / `bench_gc`: a trial is an ordinary agent and
+ * sees the whole catalog — including these. A child that starts its own matrix
+ * spends real money outside the caller's `maxTrials` budget, which caps one
+ * call and not a tree of them; and a trial that reclaims sessions would delete
+ * the log of the very run measuring it.
  *
  * This default is a guard rail, not a prohibition: comparing how well two
  * models DRIVE a benchmark is a real experiment, so naming a tool in an arm's
  * `allow` lifts it out of this list. A stated intent beats a safe default; an
  * unstated one does not.
  */
-const DEFAULT_DENY_TOOLS = ['ask_user_question', 'bench_run', 'bench_history']
+const DEFAULT_DENY_TOOLS = ['ask_user_question', 'bench_run', 'bench_history', 'bench_gc']
 
 /** Output bytes handed to the check command; enough to grep, small enough for an env var. */
 const CHECK_OUTPUT_LIMIT = 8192
@@ -82,6 +90,76 @@ const CHECK_OUTPUT_LIMIT = 8192
 const LEDGER_BACKEND = 'json'
 const LEDGER_UNIT = 'bench_runs'
 const LEDGER_TABLE = 'runs'
+
+/**
+ * Reclaimed sessions land here, a SIBLING of the sessions root rather than a
+ * child of it: the persistence backend treats every directory under its root
+ * as a workspace slug, and a trash folder inside it would be read as one.
+ */
+const TRASH_DIR_NAME = 'bench-trash'
+
+/** `$DSH_HOME` as the harness resolves it, without importing its (unresolvable) helper. */
+function defaultDshHome() {
+  const fromEnv = process.env.DSH_HOME
+  if (typeof fromEnv === 'string' && fromEnv.trim().length > 0) return resolve(fromEnv.trim())
+  return join(homedir(), '.dsh')
+}
+
+/** Bytes under a directory tree; missing entries count as 0 rather than throwing. */
+async function treeBytes(dir) {
+  let total = 0
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return 0
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) total += await treeBytes(full)
+    else {
+      try {
+        total += (await stat(full)).size
+      } catch { /* raced with a concurrent delete: not this run's problem */ }
+    }
+  }
+  return total
+}
+
+/** `11.4 MB` / `812 KB` — a size a human reads without counting digits. */
+function humanBytes(n) {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/**
+ * Locate one session's durable directory under the sessions root.
+ *
+ * Sessions are stored as `<root>/<workspace-slug>/<sessionId>`, and the slug is
+ * derived from a cwd this plugin does not own. Scanning for the id instead of
+ * reconstructing the slug keeps reclamation correct if that scheme ever changes.
+ *
+ * @param root - the configured sessions root.
+ * @param id - the session id to find.
+ * @returns the absolute directory path, or undefined when it is already gone.
+ */
+async function findSessionDir(root, id) {
+  let slugs
+  try {
+    slugs = await readdir(root, { withFileTypes: true })
+  } catch {
+    return undefined
+  }
+  for (const slug of slugs) {
+    if (!slug.isDirectory()) continue
+    const candidate = join(root, slug.name, id)
+    try {
+      if ((await stat(candidate)).isDirectory()) return candidate
+    } catch { /* not under this slug */ }
+  }
+  return undefined
+}
 
 /** Median of a numeric sample; 0 for an empty one. Even-length takes the lower middle. */
 function median(values) {
@@ -197,6 +275,45 @@ function signedMs(ms) {
   return n < 0 ? `${n}ms` : `+${n}ms`
 }
 
+/** Below this relative gap in decode tokens the arms count as equal-volume. */
+const VOLUME_TOLERANCE = 0.15
+
+/**
+ * Split one arm's extra GENERATING time into volume and throughput.
+ *
+ * Generating time is tokens / rate, so a bigger `decodeMs` can mean the model
+ * is slower OR that the arm simply wrote more — and those have opposite fixes.
+ * A deny-shell arm that falls back to reading files one by one generates twice
+ * the tokens at a HIGHER tok/s and still loses; reporting that as "80%
+ * generating" invites the reader to blame the model for the tool surface.
+ *
+ * The decomposition is exact: pricing the volume delta at the fastest arm's
+ * rate and charging the remainder to rate leaves no residual.
+ *
+ * @param slower - the arm being explained.
+ * @param fastest - the baseline arm.
+ * @returns signed millisecond components, or undefined when the volumes are
+ *   close enough that the caller's "at comparable token volume" caveat holds.
+ */
+function splitGenerating(slower, fastest) {
+  if (!(fastest.medDecodeTokens > 0) || !(fastest.medDecodeMs > 0)) return undefined
+  if (!(slower.medDecodeTokens > 0)) return undefined
+  const ratio = slower.medDecodeTokens / fastest.medDecodeTokens
+  if (Math.abs(ratio - 1) < VOLUME_TOLERANCE) return undefined
+  const fastestRate = fastest.medDecodeTokens / fastest.medDecodeMs
+  const volumeMs = (slower.medDecodeTokens - fastest.medDecodeTokens) / fastestRate
+  return { ratio, volumeMs, rateMs: (slower.medDecodeMs - fastest.medDecodeMs) - volumeMs }
+}
+
+/** The one-line reading of a volume/throughput split, in plain cause terms. */
+function generatingVerdict(split) {
+  const volume = Math.abs(split.volumeMs)
+  const rate = Math.abs(split.rateMs)
+  if (volume >= rate * 2) return 'mostly WHAT IT WROTE, not how fast it writes; the lever is the trajectory or the tool surface, not the model'
+  if (rate >= volume * 2) return 'mostly GENERATION SPEED despite the volume gap; that lever is the model or the route'
+  return 'output length and generation speed contribute comparably, so neither alone explains the gap'
+}
+
 /**
  * Split each slower arm's extra model time against the fastest arm into
  * waiting and generating.
@@ -224,16 +341,27 @@ function attributeSlowness(variants) {
     const extraGen = v.medDecodeMs - fastest.medDecodeMs
     const attributed = extraWait + extraGen
     if (attributed <= 0) continue
-    const total = `**${v.label}** spent ${v.medLlmMs - fastest.medLlmMs}ms more than \`${fastest.label}\`: `
+    const total = `- **${v.label}** spent ${v.medLlmMs - fastest.medLlmMs}ms more than \`${fastest.label}\`: `
     // Percentages only mean something when both components point the same way.
     // One arm waiting longer while GENERATING faster is a real and common
     // pattern; reporting it as "292% waiting, 0% generating" was nonsense.
     if (extraWait < 0 || extraGen < 0) {
       lines.push(`${total}waiting ${signedMs(extraWait)}, generating ${signedMs(extraGen)} — the two move in opposite directions, so no split applies`)
-      continue
+    } else {
+      const waitPct = Math.round((extraWait / attributed) * 100)
+      lines.push(`${total}${waitPct}% waiting (${signedMs(extraWait)}), ${100 - waitPct}% generating (${signedMs(extraGen)})`)
     }
-    const waitPct = Math.round((extraWait / attributed) * 100)
-    lines.push(`${total}${waitPct}% waiting (${signedMs(extraWait)}), ${100 - waitPct}% generating (${signedMs(extraGen)})`)
+    // The generating share is only a MODEL verdict when both arms wrote about
+    // the same amount. When they did not, say so here rather than leaving the
+    // reader to notice it in the tokens column.
+    const split = splitGenerating(v, fastest)
+    if (split !== undefined) {
+      lines.push(
+        `  - the generating share splits again: ${signedMs(split.volumeMs)} from output volume `
+        + `(${split.ratio.toFixed(1)}x the decode tokens, ${fastest.medDecodeTokens} → ${v.medDecodeTokens}), `
+        + `${signedMs(split.rateMs)} from throughput — ${generatingVerdict(split)}`,
+      )
+    }
   }
   return lines
 }
@@ -248,6 +376,13 @@ export function apply(ctx, config) {
     ? config.checkTimeoutMs
     : DEFAULT_CHECK_TIMEOUT_MS
   const denyTools = Array.isArray(config?.denyTools) ? config.denyTools : DEFAULT_DENY_TOOLS
+  // The persistence backend takes its own `root`; there is no service that
+  // reports it back, so this is a config key with the stock default rather
+  // than a guess a non-default deployment could not correct.
+  const sessionsRoot = typeof config?.sessionsRoot === 'string' && config.sessionsRoot.length > 0
+    ? resolve(config.sessionsRoot)
+    : join(defaultDshHome(), 'sessions')
+  const trashRoot = join(sessionsRoot, '..', TRASH_DIR_NAME)
 
   // Optional seams. Each callback runs only while its service is composed and
   // unloads when it goes away, so a captured context is either live or absent —
@@ -435,6 +570,11 @@ export function apply(ctx, config) {
   const collect = (run, result, timedOut, notes) => {
     const session = run.localAgent?.session
     const row = {
+      // Every trial leaves a durable session directory behind and nothing in
+      // the harness reclaims it. Recording the id is what lets `bench_gc`
+      // delete only sessions this plugin created, instead of guessing from a
+      // header that marks every subagent child identically.
+      sessionId: typeof session?.id === 'string' ? session.id : undefined,
       stopReason: result?.stopReason ?? 'error',
       timedOut,
       steps: 0,
@@ -444,6 +584,7 @@ export function apply(ctx, config) {
       ttftMs: 0,
       ttftTotalMs: 0,
       decodeMs: 0,
+      decodeTokens: 0,
       tokPerSec: 0,
       toolMs: 0,
       toolMix: new Map(),
@@ -485,6 +626,10 @@ export function apply(ctx, config) {
           // many of an arm's extra milliseconds went to waiting vs generating.
           row.ttftTotalMs = stats.ttftMs
           row.decodeMs = stats.decodeMs
+          // Generating time is volume x rate. Without the volume the split
+          // below cannot tell "the model is slow" from "the arm wrote twice
+          // as much", and those have opposite fixes.
+          row.decodeTokens = stats.decodeTokens
         }
       } catch (error) {
         notes.add(`sessionStats unavailable: ${String(error?.message ?? error)}`)
@@ -684,7 +829,7 @@ export function apply(ctx, config) {
       )
     }
     lines.push('')
-    lines.push('_`llm ms` splits into `ttft ms` (waiting on the provider) and `tok/s` (generation throughput): at comparable token volume, a gap in the first is mostly queueing, a gap in the second is mostly the model. `tool ms` is wall time spent inside tools, outside the model entirely._')
+    lines.push('_`llm ms` splits into `ttft ms` (waiting on the provider) and `tok/s` (generation throughput): at comparable token volume, a gap in the first is mostly queueing, a gap in the second is mostly the model — when the volumes are NOT comparable, the attribution below separates writing more from writing slower. `tool ms` is wall time spent inside tools, outside the model entirely._')
 
     const ablated = value.variants.filter((v) => v.suppress.length > 0)
     if (ablated.length > 0) {
@@ -705,7 +850,8 @@ export function apply(ctx, config) {
       lines.push('')
       lines.push('**Where the extra time went**')
       lines.push('')
-      for (const line of attribution) lines.push(`- ${line}`)
+      // Already bulleted: the split carries its own nested sub-lines.
+      for (const line of attribution) lines.push(line)
       lines.push('')
       lines.push('_Waiting is provider-side and moves with load. Throughput is mostly the model, but shared batching degrades it under load too — measured across two runs an hour apart, one arm\'s throughput fell 17% while another\'s rose 19%. Treat the generating share as an UPPER BOUND on the model\'s own disadvantage, and re-run at a different hour before trusting either half._')
     }
@@ -810,6 +956,7 @@ export function apply(ctx, config) {
                 'label', 'provider', 'model', 'runs', 'completed', 'checked', 'passed',
                 'outcomes', 'medSteps', 'medToolCalls', 'medTokens', 'medLlmMs',
                 'medTtftMs', 'medTokPerSec', 'medToolMs', 'medTtftTotalMs', 'medDecodeMs',
+                'medDecodeTokens',
                 'suppress', 'medSuppressed', 'topTools',
               ],
               properties: {
@@ -830,6 +977,7 @@ export function apply(ctx, config) {
                 medToolMs: { type: 'integer' },
                 medTtftTotalMs: { type: 'integer' },
                 medDecodeMs: { type: 'integer' },
+                medDecodeTokens: { type: 'integer' },
                 suppress: { type: 'string' },
                 medSuppressed: { type: 'integer' },
                 topTools: { type: 'string' },
@@ -894,6 +1042,7 @@ export function apply(ctx, config) {
             medToolMs: 0,
             medTtftTotalMs: 0,
             medDecodeMs: 0,
+            medDecodeTokens: 0,
             suppress: (variant.suppress ?? []).join(', '),
             medSuppressed: 0,
             topTools: '—',
@@ -919,6 +1068,8 @@ export function apply(ctx, config) {
       const observedKinds = new Set()
       /** Every tool name offered to a trial, for diagnosing an allow/deny that matched nothing. */
       const offeredTools = new Set()
+      /** Durable session ids this run created, so `bench_gc` can reclaim exactly these. */
+      const sessionIds = []
       let ranTrials = 0
       for (const variant of args.variants) {
         const rows = []
@@ -949,6 +1100,7 @@ export function apply(ctx, config) {
             continue
           }
           const row = collect(settled.run, settled.result, settled.timedOut, notes)
+          if (row.sessionId !== undefined) sessionIds.push(row.sessionId)
           row.suppressed = settled.stripped ?? 0
           row.hidden = settled.hidden ?? 0
           rows.push(row)
@@ -1012,6 +1164,7 @@ export function apply(ctx, config) {
           medToolMs: Math.round(median(rows.map((row) => row.toolMs))),
           medTtftTotalMs: Math.round(median(rows.map((row) => row.ttftTotalMs))),
           medDecodeMs: Math.round(median(rows.map((row) => row.decodeMs))),
+          medDecodeTokens: Math.round(median(rows.map((row) => row.decodeTokens))),
           topTools: formatToolMix(mix, rows.length),
         })
       }
@@ -1044,6 +1197,9 @@ export function apply(ctx, config) {
             plannedTrials,
             ranTrials,
             variants,
+            // Flat, not per-variant: reclamation cares which directories this
+            // run owns, never which arm produced them.
+            sessionIds,
           })
         } catch (error) {
           notes.add(`ledger write failed: ${String(error?.message ?? error)}`)
@@ -1160,6 +1316,138 @@ export function apply(ctx, config) {
     presentCall: (args) => ({
       card: 'generic',
       title: 'Bench history',
+      kind: 'other',
+      rawInput: args,
+    }),
+  })
+
+  ctx.tools.register({
+    name: 'bench_gc',
+    description:
+      'Reclaim the durable session directories that past bench_run trials left behind. Nothing in the '
+      + 'harness expires them, and one matrix of 2 arms x repeat 3 leaves 6. Targets come from the ledger, '
+      + 'so only sessions this plugin created are ever touched. It reports without changing anything '
+      + 'unless `confirm` is true, and reclaiming MOVES directories to a trash folder; `purge` is the '
+      + 'separate, irreversible step that empties it.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: [],
+      properties: {
+        task: { type: 'string', description: 'Only reclaim sessions from runs whose task contains this text.' },
+        confirm: { type: 'boolean', description: 'Actually move the directories. Without it this only reports.' },
+        purge: { type: 'boolean', description: 'Permanently delete the trash folder instead of reclaiming. Irreversible; needs `confirm`.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['recorded', 'found', 'reclaimed', 'bytes', 'report'],
+        properties: {
+          recorded: { type: 'integer' },
+          found: { type: 'integer' },
+          reclaimed: { type: 'integer' },
+          bytes: { type: 'integer' },
+          report: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.report }],
+    },
+
+    async execute(args) {
+      // Purge is a different operation on a different directory: it empties the
+      // trash rather than filling it, so it never consults the ledger.
+      if (args.purge === true) {
+        const bytes = await treeBytes(trashRoot)
+        if (bytes === 0) {
+          return { recorded: 0, found: 0, reclaimed: 0, bytes: 0, report: `Nothing to purge — \`${trashRoot}\` is empty or absent.` }
+        }
+        if (args.confirm !== true) {
+          return {
+            recorded: 0, found: 0, reclaimed: 0, bytes,
+            report: `Purge would permanently delete ${humanBytes(bytes)} from \`${trashRoot}\`. This cannot be undone. Pass \`confirm: true\` to do it.`,
+          }
+        }
+        await rm(trashRoot, { recursive: true, force: true })
+        return { recorded: 0, found: 0, reclaimed: 0, bytes, report: `Purged ${humanBytes(bytes)} — \`${trashRoot}\` is gone.` }
+      }
+
+      const unit = await openLedger()
+      if (unit === undefined) {
+        return { recorded: 0, found: 0, reclaimed: 0, bytes: 0, report: 'No ledger: the storage seam is not composed, so there is no record of which sessions bench_run created.' }
+      }
+      const snapshot = await unit.loadAll()
+      const runs = Object.values(snapshot.tables?.[LEDGER_TABLE] ?? {})
+        .filter((run) => run !== null && typeof run === 'object')
+      const matching = args.task === undefined ? runs : runs.filter((run) => String(run.task ?? '').includes(args.task))
+
+      // Runs recorded before session ids were kept can never be reclaimed from
+      // the ledger. Saying how many rather than silently reporting a smaller
+      // number keeps the count honest against what the user sees on disk.
+      const legacy = matching.filter((run) => !Array.isArray(run.sessionIds)).length
+      const ids = [...new Set(matching.flatMap((run) => (Array.isArray(run.sessionIds) ? run.sessionIds : [])))]
+
+      const targets = []
+      let bytes = 0
+      for (const id of ids) {
+        const dir = await findSessionDir(sessionsRoot, id)
+        if (dir === undefined) continue
+        const size = await treeBytes(dir)
+        bytes += size
+        targets.push({ id, dir, size })
+      }
+
+      const preface = []
+      if (legacy > 0) {
+        preface.push(`${legacy} older run(s) predate session-id recording and cannot be reclaimed from the ledger; delete those directories by hand if they are still around.`)
+      }
+      const gone = ids.length - targets.length
+      if (gone > 0) preface.push(`${gone} recorded session(s) are no longer in the sessions root — already reclaimed, or deleted by hand.`)
+
+      if (targets.length === 0) {
+        const body = ids.length === 0
+          ? 'No recorded bench session to reclaim.'
+          : `All ${ids.length} recorded session(s) have already left the sessions root — reclaimed into \`${trashRoot}\`, or deleted by hand.`
+        return { recorded: ids.length, found: 0, reclaimed: 0, bytes: 0, report: [body, ...preface].join('\n\n') }
+      }
+
+      if (args.confirm !== true) {
+        const lines = [
+          `${targets.length} bench session(s) on disk, ${humanBytes(bytes)} total.`,
+          '',
+          `They would be MOVED to \`${trashRoot}\` — not deleted. Pass \`confirm: true\` to do it, then \`purge\` when you no longer want them back.`,
+        ]
+        if (preface.length > 0) lines.push('', ...preface)
+        return { recorded: ids.length, found: targets.length, reclaimed: 0, bytes, report: lines.join('\n') }
+      }
+
+      await mkdir(trashRoot, { recursive: true })
+      let reclaimed = 0
+      let movedBytes = 0
+      const failures = []
+      for (const target of targets) {
+        try {
+          await rename(target.dir, join(trashRoot, target.id))
+          reclaimed += 1
+          movedBytes += target.size
+        } catch (error) {
+          failures.push(`${target.id}: ${String(error?.message ?? error)}`)
+        }
+      }
+
+      const lines = [`Reclaimed ${reclaimed} of ${targets.length} bench session(s), ${humanBytes(movedBytes)}, to \`${trashRoot}\`.`]
+      if (failures.length > 0) {
+        lines.push('', `${failures.length} could not be moved:`, ...failures.map((f) => `- ${f}`))
+      }
+      if (preface.length > 0) lines.push('', ...preface)
+      lines.push('', '_Nothing is deleted yet: move them back to restore, or run `bench_gc` with `purge: true, confirm: true` to free the space. The session projection cache keeps its own entries for these ids and is left alone._')
+      return { recorded: ids.length, found: targets.length, reclaimed, bytes: movedBytes, report: lines.join('\n') }
+    },
+
+    presentCall: (args) => ({
+      card: 'generic',
+      title: args?.purge === true ? 'Purge bench trash' : 'Reclaim bench sessions',
       kind: 'other',
       rawInput: args,
     }),

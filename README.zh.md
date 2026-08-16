@@ -6,7 +6,7 @@
 
 为 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 而写。
 
-插件注册两个工具：`bench_run` 负责测量，`bench_history` 负责和历史运行对比。每次试验都是一个全新的一次性 `spawn` 子 agent，它**只**看得到任务文本、看不到父会话历史——这是各个 arm 可比的前提。
+插件注册三个工具：`bench_run` 负责测量，`bench_history` 负责和历史运行对比，`bench_gc` 负责回收试验留下的会话日志。每次试验都是一个全新的一次性 `spawn` 子 agent，它**只**看得到任务文本、看不到父会话历史——这是各个 arm 可比的前提。
 
 ## 为什么做这个
 
@@ -101,6 +101,17 @@ Ran 9/9 trials.
 
 这个差距里大约一半可能换个网关、换个时段就没了，另一半则永远不会。两个分量之和不等于 `llm ms` 的原始差值——框架开销和每步的其他成本不在这两者之内——所以百分比是"已归因部分"的占比。
 
+只有当两个 arm 写的量差不多时，"generating" 才是对**模型**的判决。量不相当时报告会再拆一层，把产出量的差按最快 arm 自己的速率折算成毫秒：
+
+```
+- **deny-shell** spent 25361ms more than `full`: 20% waiting (+5093ms), 80% generating (+20268ms)
+  - the generating share splits again: +23281ms from output volume (10.5x the decode tokens,
+    280 → 2932), -3013ms from throughput — mostly WHAT IT WROTE, not how fast it writes;
+    the lever is the trajectory or the tool surface, not the model
+```
+
+没有第二行的话，一个吐得**更快**（129 vs 114 tok/s）、只是写了十倍多的 arm 会被读成"80% 在生成"——于是本该记在工具面头上的账，被算到了模型头上。
+
 ### 历史台账
 
 每一次确认执行的运行都会通过 storage seam 记录下来（json backend 下的 `$DSH_HOME/storages/bench_runs.json`），`bench_history` 负责读回：
@@ -120,6 +131,22 @@ Ran 9/9 trials.
 **这一行就是台账存在的全部理由。** 单次测量分不清"端点本来就慢"和"那一分钟正好挤"——两次就能分清。吞吐稳住而延迟变动，是 provider 排队；两者一起动，说明负载已经压到解码路径，或者路由换了。而当两个 arm 在同一时间窗内**朝相反方向**漂移时，原因就不在你的网络——是某一个端点自己的负载。
 
 dry run 不写台账。storage seam 缺失时运行照常完成，并明确告知没有被记录。
+
+### 回收试验留下的会话
+
+每一次试验都是一个真实会话，带一份持久日志，而**harness 里没有任何东西会回收它们**。一个 2 个 arm × repeat 3 的矩阵，就在 `$DSH_HOME/sessions/<workspace>/` 下永久留下六个目录。`bench_gc` 负责回收：
+
+```jsonc
+{}                                  // 只报告：有多少个、占多少空间
+{ "confirm": true }                 // 移动到 $DSH_HOME/bench-trash/
+{ "purge": true, "confirm": true }  // 清空回收站——不可逆
+```
+
+目标只来自台账，绝不来自文件系统。bench 子会话的头部是 `{"origin": "subagent", "delegationDepth": 2, "agentPreset": "standard"}`——和你自己派出去的任何子 agent 完全一样，**没有 label 可以匹配**。所以现在每次运行都会记下试验的 session id，`bench_gc` 只碰它能证明是自己创建的目录。在这之前记录的运行会被明确报成"无法回收"，而不是从计数里悄悄消失。
+
+回收是**移动**，不是删除；`purge` 是另一步，且不可逆。回收站是 sessions 根目录的**兄弟**而不是子目录：持久化后端会把它根目录下的每个目录都当成一个 workspace slug，放在里面的回收站会被当成其中之一。
+
+有两样东西是刻意不碰的：会话投影缓存（`$DSH_HOME/storages/session_projcache.json`）里被回收 id 的条目会留着——它属于另一个插件，schema 不归这里改；台账行本身也留着，因为 `bench_history` 记的是"测过什么"，不是"磁盘上还剩什么"。
 
 ### 消融轴
 
@@ -167,14 +194,16 @@ dry run 不写台账。storage seam 缺失时运行照常完成，并明确告�
 
 收窄的实现方式是过滤已装配的工具目录，外加一道 guard 兜底拒绝执行。这里**刻意没有**用 `SubagentStartRequest.toolFilter`：它会变成 `tools.restrict()`，而后者只遮蔽全局工具、遇到 scope-local 名字直接失败——而在标准装配里，所有有意思的工具（`bash`、`pwsh`、`read`、`glob`、`todo_write`、`web_search`、`ask_user_question`）都是由 *agent preset* 注册的，不是全局注册的。基于 restrict 的过滤器根本碰不到它们。
 
-默认在**所有**试验里禁用三个工具（`denyTools` 可配）：
+默认在**所有**试验里禁用几个工具（`denyTools` 可配）：
 
 - `ask_user_question` —— 一次性的 bench 子 agent 背后没有人，提问只会把试验挂住、把墙钟时间灌水；而且一个跑去提问的 arm 根本没尝试任务，却会和一个老老实实做完的 arm 并排出现在同样的列里。
-- `bench_run` 和 `bench_history` —— 试验本身就是一个普通 agent，能看到完整目录，包括这两个。子 agent 自己再开一个矩阵，花的是 `maxTrials` 管不到的钱——那个上限管的是单次调用，不是一棵调用树。
+- `bench_run`、`bench_history`、`bench_gc` —— 试验本身就是一个普通 agent，能看到完整目录，包括这几个。子 agent 自己再开一个矩阵，花的是 `maxTrials` 管不到的钱——那个上限管的是单次调用，不是一棵调用树；而一个去回收会话的试验，会把正在度量它的那次运行的日志删掉。
 
 这是护栏，不是禁令。"比较两个模型**驾驭** benchmark 的能力"是个正当实验，所以只要在某个 arm 的 `allow` 里点名，就能把该工具从默认 deny 里捞出来——**明确表达的意图压过安全默认，没表达的则不然**。同一个 arm 里既 allow 又 deny 同一个名字会直接报错，而不是悄悄替你决定。
 
 某个名字如果从没被提供给试验，会**逐名**报出来，并附上完整的可用目录——正是这条检查抓住了"在 shell 工具叫 `pwsh` 的机器上 `deny: [\"bash\"]`"这种情况。
+
+这条轴值得单开一个 arm，是因为拿掉一个工具动的是整条轨迹，不只是一次调用。在"统计该目录下所有 `.py` 文件总行数"这道题上，`deny: ["pwsh"]` 把该 arm 从一条 shell 命令逼成了 `read×4.7, glob×2.3, subagent, workflow`：步数 2 → 5，token 8425 → 16310，耗时 ~6s → ~46s。两边仍然 3/3 通过——不给 shell 也够得着答案，代价是六倍。
 
 汇总口径是**中位数 + 计数，不用均值**。轨迹结果的分布更接近伯努利而不是高斯，对双峰样本取均值会报出一个任何一次运行都没产生过的数。`repeat` 小于 3 时，报告会明确提示那几列"中位数"只是单个样本、不构成趋势。
 
@@ -186,7 +215,8 @@ dry run 不写台账。storage seam 缺失时运行照常完成，并明确告�
 | `maxTrials` | `24` | 单次调用 `variants × repeat` 的硬上限。 |
 | `trialTimeoutMs` | `300000` | 单次试验的截止时间。没有它，一条卡死的路由能把整个矩阵一直挂着——曾经有一条坏路由，在总共 6 分钟的运行里独占了 5 分钟的重试退避。 |
 | `checkTimeoutMs` | `60000` | 单次 check 的截止时间。 |
-| `denyTools` | `["ask_user_question"]` | 无视变体设置，在所有试验里一律禁用。 |
+| `denyTools` | `["ask_user_question", "bench_run", "bench_history", "bench_gc"]` | 无视变体设置，在所有试验里一律禁用。arm 的 `allow` 可以把某个名字从这个列表里提出来。 |
+| `sessionsRoot` | `$DSH_HOME/sessions` | `bench_gc` 去哪里找试验会话。只有当持久化后端被配了非默认的 `root` 时才需要设——运行时没有任何接口能把它读回来。 |
 
 ## 有意为之的限制
 
@@ -224,6 +254,8 @@ P2 加上了消融轴，而它的第一次真机运行立刻暴露了两个**构
 
 那次运行同时说明了，"什么都没匹配上"的诊断比两条轴本身更重要：`skill-catalog` 根本不是本装配会注入的来源类型，于是一个标着 `no-skills` 的 arm 悄悄带着完整上下文跑完了——**没有那条警告，它会被读成"技能目录没用"的证据**。同一轮里还把 `bench_run` 和 `bench_history` 设为试验默认禁用，因为可用工具清单显示一次试验能自己再开一个矩阵。
 
+真正让工具收窄**改变了行为**的那一跑，又暴露出归因的另一处缺陷。`deny: ["pwsh"]` 的 arm 慢了六倍，报告说"80% 在生成"——可那个 arm 的 tok/s 反而**更高**，只是写了十倍多的字，于是这句话把账记到了模型头上，而真正的原因是工具面。现在只要两个 arm 的产出长度相差超过 15%，"生成"那一份就会再拆成产出量和吞吐两项。
+
 ### 验证到哪一步了
 
 每个功能都是对着真实运行写出来的，但不是每条路径都在真机上跑过。失败路径目前只有 mock 覆盖，这里如实标注而不含糊带过：
@@ -232,10 +264,11 @@ P2 加上了消融轴，而它的第一次真机运行立刻暴露了两个**构
 | --- | --- |
 | 子 agent 试验、指标折叠、报告渲染 | **真机** |
 | `check` 通过/失败、台账写入、`bench_history` 漂移 | **真机** |
-| ttft / 吞吐 / 工具耗时拆分、归因 | **真机**，含异号那种情况 |
+| ttft / 吞吐 / 工具耗时拆分、归因 | **真机**，含异号那种情况，以及"产出量 vs 吞吐"的二次拆分 |
 | 上下文消融（`suppress`） | **真机**——每次运行剥掉 3 条消息 |
 | 两条轴的"什么都没匹配上"诊断 | **真机**——抓到了本装配根本不注入的 `skill-catalog`，以及在 shell 是 `pwsh` 的机器上 `deny: ["bash"]` |
-| 工具收窄（`allow` / `deny`） | **真机执行过**（`pwsh` 在过滤前的目录里并被剥掉），但还没有任何一次运行显示它**改变了行为**：那道题两个 arm 本来就不用 shell。换一道非用 shell 不可的题才能坐实。 |
+| 工具收窄（`allow` / `deny`） | **真机验证，且确认会改变行为**——在"统计所有 `.py` 文件总行数"这道题上，`deny: ["pwsh"]` 把该 arm 从 `pwsh×1.3` 逼成了 `read×4.7, glob×2.3, subagent, workflow`：步数 2 → 5，token 8425 → 16310，耗时 ~6s → ~46s。两边仍然 3/3 通过，所以结论是*不给 shell 也做得成，但贵 6 倍* |
+| `bench_gc` 的回收 / purge / 目标已消失 / 早于 id 记录的台账行 | **真实文件系统 fixture**——在磁盘上搭出真实会话树跑通全流程，并断言无关会话不受影响；还没有对着真正的 `$DSH_HOME` 跑过 |
 | 单试验超时、check 失败、seam 缺失、provider 不支持该能力 | **仅 mock**——真机还没撞上过 |
 
 ## 路线图
